@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	dispatchCapacity = 1024
+	dispatchCapacity = engine.MaxAlertsPerCommit
 	clientCapacity   = 32
 	maxClients       = 256
 	maxUserClients   = 16

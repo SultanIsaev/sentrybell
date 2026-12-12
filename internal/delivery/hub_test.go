@@ -25,9 +25,13 @@ func TestSlowClientDoesNotBlockAnotherUserOrDurablePublisher(t *testing.T) {
 		t.Fatal("other user saw the wrong events")
 	}
 
-	// Simulate a paused dispatcher. Publishing more than its capacity is
-	// synchronous and bounded even with no receiver.
-	hub.Publish(make([]engine.Alert, dispatchCapacity+3))
+	// A paused dispatcher can hold one maximum-size commit. Publishing the
+	// next alerts is still nonblocking when the queue is full.
+	hub.Publish(make([]engine.Alert, engine.MaxAlertsPerCommit))
+	if stats := hub.Stats(); stats.Queued != engine.MaxAlertsPerCommit || stats.DispatchDrops != 0 {
+		t.Fatalf("dispatcher cannot hold one maximum-size commit: %+v", stats)
+	}
+	hub.Publish(make([]engine.Alert, 3))
 	if stats := hub.Stats(); stats.Queued != dispatchCapacity || stats.DispatchDrops != 3 {
 		t.Fatalf("dispatcher queue or counters incorrect: %+v", stats)
 	}

@@ -7,7 +7,9 @@ import (
 	"time"
 )
 
-const maxCombinedMarketAlerts = maxBatchAlerts * 2
+// MaxAlertsPerCommit bounds a coalesced market transaction and sizes the
+// delivery buffer for one committed batch.
+const MaxAlertsPerCommit = maxBatchAlerts * 2
 
 type writeRequest struct {
 	change Change
@@ -47,7 +49,7 @@ func (e *Engine) runWriter() {
 						closed = true
 						break poll
 					}
-					if !next.change.market || len(combined.Alerts)+len(next.change.Alerts) > maxCombinedMarketAlerts {
+					if !next.change.market || len(combined.Alerts)+len(next.change.Alerts) > MaxAlertsPerCommit {
 						pending = &next
 						break poll
 					}

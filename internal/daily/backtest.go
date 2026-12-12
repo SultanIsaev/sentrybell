@@ -20,7 +20,7 @@ const (
 
 const (
 	standardHistoryPoints = 64
-	extendedHistoryPoints = 512
+	extendedHistoryPoints = 384 // Covers MaxDays and the lookback with a shared cache key.
 	backtestWarmupCandles = 2
 	openCandleAllowance   = 1 // Leave room for a provider row filtered as still open.
 )

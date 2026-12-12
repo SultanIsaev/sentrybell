@@ -15,7 +15,10 @@ import (
 	"sentrybell/internal/rules"
 )
 
-const maxHistoryRows = 10000
+const (
+	maxHistoryRows = 10000
+	poolSize       = 12 // One connection is reserved for the durable writer.
+)
 
 //go:embed schema.sql
 var schema string
@@ -30,7 +33,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	if err != nil {
 		return nil, errors.New("invalid SENTRYBELL_DATABASE_URL")
 	}
-	cfg.MaxConns = 8
+	cfg.MaxConns = poolSize
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err

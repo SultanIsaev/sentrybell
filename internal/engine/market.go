@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	marketShardCount = 8
+	marketShardCount = 16
 	marketQueueSize  = 256
 	marketBatchSize  = 32
 )

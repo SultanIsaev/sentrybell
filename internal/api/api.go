@@ -37,6 +37,12 @@ type History interface {
 	ListAlerts(context.Context, string, *time.Time) ([]engine.Alert, error)
 }
 
+const (
+	maxConcurrentBacktests = 24
+	maxAdmittedBacktests   = 256
+	backtestDeadline       = 12 * time.Second
+)
+
 //go:embed openapi.yaml
 var openAPI []byte
 
@@ -88,9 +94,9 @@ func limit(budget chan struct{}, next http.Handler) http.Handler {
 }
 
 func limitBacktests(next http.Handler) http.Handler {
-	active := make(chan struct{}, 16)
-	return limit(make(chan struct{}, 256), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	active := make(chan struct{}, maxConcurrentBacktests)
+	return limit(make(chan struct{}, maxAdmittedBacktests), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), backtestDeadline)
 		defer cancel()
 		select {
 		case active <- struct{}{}:
