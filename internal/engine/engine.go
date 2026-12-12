@@ -385,6 +385,25 @@ func (e *Engine) List(ctx context.Context, user string) ([]rules.Rule, error) {
 	return list, nil
 }
 
+// BacktestRules copies immutable definitions under the catalog owner.
+// Grouping and provider reads take place after releasing the gate.
+func (e *Engine) BacktestRules(ctx context.Context) ([]rules.Rule, error) {
+	unlock, err := e.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	definitions := make([]rules.Rule, 0, e.ruleCount)
+	for _, owned := range e.byUser {
+		for _, rule := range owned {
+			if rule.News == nil && len(rule.StreamIndicators) == 0 {
+				definitions = append(definitions, *rule)
+			}
+		}
+	}
+	return definitions, nil
+}
+
 // Get returns an immutable rule snapshot without retaining ownership during
 // historical data retrieval and evaluation.
 func (e *Engine) Get(ctx context.Context, user, id string) (rules.Rule, error) {

@@ -60,7 +60,7 @@ func New(rules RuleEngine, store History, backtest Backtest, health, live http.H
 	mux.Handle("POST /users/{user_id}/rules", limit(budget, http.HandlerFunc(s.create)))
 	mux.Handle("GET /users/{user_id}/rules", limit(budget, http.HandlerFunc(s.list)))
 	mux.Handle("DELETE /users/{user_id}/rules/{rule_id}", limit(budget, http.HandlerFunc(s.delete)))
-	mux.Handle("GET /users/{user_id}/rules/{rule_id}/backtest", limit(make(chan struct{}, 8), http.HandlerFunc(s.runBacktest)))
+	mux.Handle("GET /users/{user_id}/rules/{rule_id}/backtest", limitBacktests(http.HandlerFunc(s.runBacktest)))
 	mux.Handle("GET /users/{user_id}/alerts", limit(budget, http.HandlerFunc(s.alerts)))
 	if live != nil {
 		mux.HandleFunc("GET /users/{user_id}/alerts/live", func(w http.ResponseWriter, r *http.Request) {
@@ -85,6 +85,22 @@ func limit(budget chan struct{}, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func limitBacktests(next http.Handler) http.Handler {
+	active := make(chan struct{}, 16)
+	return limit(make(chan struct{}, 256), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		defer cancel()
+		select {
+		case active <- struct{}{}:
+			defer func() { <-active }()
+			next.ServeHTTP(w, r.WithContext(ctx))
+		case <-ctx.Done():
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "backtest queue deadline exceeded; retry later")
+		}
+	}))
 }
 
 func (s Server) create(w http.ResponseWriter, r *http.Request) {
@@ -157,8 +173,7 @@ func (s Server) runBacktest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
-	defer cancel()
+	ctx := r.Context()
 	rule, err := s.engine.Get(ctx, user, r.PathValue("rule_id"))
 	if err != nil {
 		s.respondError(w, r, err)

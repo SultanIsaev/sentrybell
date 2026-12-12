@@ -73,7 +73,9 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 	market := &feed.Feed{URL: wsURL, APIKey: key, Logger: logger}
 	var ready atomic.Bool
 	ready.Store(true)
-	backtest := daily.New(daily.NewProvider(rest))
+	provider := daily.NewProvider(daily.NewSnapshots(rest, store))
+	backtest := daily.New(provider)
+	refresh := daily.NewRefresher(e, provider, store, logger)
 	newsFeed := &news.Feed{Source: news.NewProvider(rest), Logger: logger}
 	handler := api.New(e, store, backtest, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -83,6 +85,7 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ready": ready.Load(), "feed_enabled": enableFeed, "feed": market.Stats(),
 			"news_enabled": key != "", "news": newsFeed.Stats(), "engine": e.Stats(), "delivery": hub.Stats(),
+			"daily_refresh": refresh.Stats(), "rest": rest.Stats(),
 		})
 	}), hub, logger)
 	server := &http.Server{
@@ -105,7 +108,14 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 	go func() {
 		defer close(newsDone)
 		if key != "" {
-			newsFeed.Run(feedCtx, e)
+			newsFeed.Run(twelvedata.Background(feedCtx), e)
+		}
+	}()
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		if key != "" {
+			refresh.Run(feedCtx)
 		}
 	}()
 	logger.Info("engine ready", "addr", addr, "feed_enabled", enableFeed, "news_enabled", key != "")
@@ -126,5 +136,6 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 	// The feed's database operations have a deadline shorter than grace.
 	<-feedDone
 	<-newsDone
+	<-refreshDone
 	return err
 }
