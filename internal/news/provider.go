@@ -85,7 +85,7 @@ func (p *Provider) collect(ctx context.Context, since time.Time, params url.Valu
 			return fmt.Errorf("decode press releases: %w", err)
 		}
 		if payload.Releases == nil {
-			return errors.New("Twelve Data response is missing press_releases")
+			return errors.New("missing press_releases in Twelve Data response")
 		}
 		var releases []release
 		if err := json.Unmarshal(payload.Releases, &releases); err != nil {

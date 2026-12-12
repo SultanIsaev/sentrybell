@@ -240,7 +240,7 @@ func (c *Client) fetch(ctx context.Context, path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, c.nextMinute()
 	}
@@ -249,7 +249,7 @@ func (c *Client) fetch(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	if len(body) > maxResponse {
-		return nil, errors.New("Twelve Data response exceeds size limit")
+		return nil, errors.New("response from Twelve Data exceeds size limit")
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, ResponseError{Code: resp.StatusCode}

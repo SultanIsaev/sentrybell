@@ -99,7 +99,7 @@ func (p *Provider) Candles(ctx context.Context, symbol string, points int, now t
 		}
 		close, ok := number(row["close"])
 		if !ok {
-			return History{}, fmt.Errorf("Twelve Data daily candle on %s has no numeric close", date)
+			return History{}, fmt.Errorf("daily candle on %s from Twelve Data has no numeric close", date)
 		}
 		candles = append(candles, Candle{Date: date, Close: close})
 		seen[date] = true
@@ -180,7 +180,7 @@ func (p *Provider) Indicators(ctx context.Context, symbol, end string, points in
 		return nil, err
 	}
 	if len(catalog.Data) == 0 {
-		return nil, errors.New("Twelve Data returned an empty indicator catalog")
+		return nil, errors.New("empty indicator catalog from Twelve Data")
 	}
 	for _, spec := range specs {
 		meta, ok := catalog.Data[spec.Name]
@@ -310,7 +310,7 @@ func setInstrument(params url.Values, symbol string) {
 func candleDate(row map[string]json.RawMessage) (string, error) {
 	var date string
 	if err := json.Unmarshal(row["datetime"], &date); err != nil {
-		return "", errors.New("Twelve Data returned a candle without a date")
+		return "", errors.New("daily candle from Twelve Data has no date")
 	}
 	if _, err := time.Parse(time.DateOnly, date); err != nil {
 		return "", fmt.Errorf("invalid daily candle date %q", date)
