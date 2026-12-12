@@ -36,22 +36,33 @@ type Condition struct {
 	right    operand
 }
 
+type Indicator struct {
+	Name    string
+	Field   string
+	Options string
+}
+
 type operand struct {
-	value       float64
-	price       bool
-	unavailable bool
+	value     float64
+	price     bool
+	indicator *Indicator
 }
 
 type Observation struct {
-	Price float64
-	Valid bool
+	Price      float64
+	Valid      bool
+	Indicators map[Indicator]float64
 }
 
 func (o operand) resolve(observation Observation) (float64, bool) {
 	if o.price {
 		return observation.Price, observation.Valid
 	}
-	return o.value, !o.unavailable
+	if o.indicator != nil {
+		value, ok := observation.Indicators[*o.indicator]
+		return value, ok
+	}
+	return o.value, true
 }
 
 // Match is pure. All comparisons see the same pair of observations, so a
@@ -114,6 +125,25 @@ func (c *Condition) collectValues(current Observation, comparisons *[][2]float64
 	right, rightOK := c.right.resolve(current)
 	if leftOK && rightOK {
 		*comparisons = append(*comparisons, [2]float64{left, right})
+	}
+}
+
+// Indicators returns the unique data series required by a compiled condition.
+func (c *Condition) Indicators() []Indicator {
+	var indicators []Indicator
+	c.collectIndicators(&indicators, make(map[Indicator]bool))
+	return indicators
+}
+
+func (c *Condition) collectIndicators(indicators *[]Indicator, seen map[Indicator]bool) {
+	for _, branch := range c.branches {
+		branch.collectIndicators(indicators, seen)
+	}
+	for _, spec := range []*Indicator{c.left.indicator, c.right.indicator} {
+		if spec != nil && !seen[*spec] {
+			seen[*spec] = true
+			*indicators = append(*indicators, *spec)
+		}
 	}
 }
 
@@ -235,13 +265,37 @@ func compileOperand(data json.RawMessage, path string, daily *bool) (operand, er
 			return operand{}, fmt.Errorf("%s.indicator requires a name and interval", path)
 		}
 		if indicator.Interval != "1day" {
-			return operand{}, fmt.Errorf("%s.indicator.interval %q is unsupported; only 1day definitions can be stored", path, indicator.Interval)
+			return operand{}, fmt.Errorf("%s.indicator.interval %q is unsupported; use 1day", path, indicator.Interval)
 		}
 		if indicator.TimePeriod != nil && *indicator.TimePeriod <= 0 {
 			return operand{}, fmt.Errorf("%s.indicator.time_period must be positive", path)
 		}
+		var options map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &options); err != nil {
+			return operand{}, fmt.Errorf("%s.indicator must be an object: %w", path, err)
+		}
+		var field string
+		if output, exists := options["field"]; exists {
+			if err := json.Unmarshal(output, &field); err != nil {
+				return operand{}, fmt.Errorf("%s.indicator.field must be a string", path)
+			}
+		}
+		delete(options, "name")
+		delete(options, "interval")
+		delete(options, "field")
+		for name, value := range options {
+			if string(value) == "null" {
+				delete(options, name)
+			}
+		}
+		parameters, err := json.Marshal(options)
+		if err != nil {
+			return operand{}, err
+		}
 		*daily = true
-		return operand{unavailable: true}, nil
+		return operand{indicator: &Indicator{
+			Name: strings.ToLower(strings.TrimSpace(indicator.Name)), Field: field, Options: string(parameters),
+		}}, nil
 	}
 	return operand{}, fmt.Errorf("%s must use value, price or a daily indicator", path)
 }

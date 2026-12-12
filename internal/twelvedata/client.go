@@ -54,16 +54,21 @@ type Client struct {
 	blockedTo time.Time
 }
 
+type Response struct {
+	Body      []byte
+	FetchedAt time.Time
+}
+
 type entry struct {
 	key     string
-	body    []byte
+	result  Response
 	expires time.Time
 }
 
 type call struct {
-	done chan struct{}
-	body []byte
-	err  error
+	done   chan struct{}
+	result Response
+	err    error
 }
 
 func New(key string) *Client {
@@ -82,15 +87,15 @@ func New(key string) *Client {
 // Get shares immutable responses and running requests across all users. Cache
 // hits and waiters do not spend credits. The mutex owns cache, admission, and
 // the provider's minute-aligned budget, but never covers network I/O.
-func (c *Client) Get(ctx context.Context, endpoint string, params url.Values, ttl time.Duration) ([]byte, error) {
+func (c *Client) Get(ctx context.Context, endpoint string, params url.Values, ttl time.Duration) (Response, error) {
 	if c.key == "" {
-		return nil, ErrDisabled
+		return Response{}, ErrDisabled
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return Response{}, err
 	}
 	if endpoint == "" || strings.ContainsAny(endpoint, "/?#%\\.") {
-		return nil, errors.New("invalid Twelve Data endpoint")
+		return Response{}, errors.New("invalid Twelve Data endpoint")
 	}
 	cacheKey := "/" + endpoint + "?" + params.Encode()
 	c.mu.Lock()
@@ -100,7 +105,7 @@ func (c *Client) Get(ctx context.Context, endpoint string, params url.Values, tt
 		if now.Before(item.expires) {
 			c.lru.MoveToFront(element)
 			c.mu.Unlock()
-			return item.body, nil
+			return item.result, nil
 		}
 		c.lru.Remove(element)
 		delete(c.cache, cacheKey)
@@ -109,9 +114,9 @@ func (c *Client) Get(ctx context.Context, endpoint string, params url.Values, tt
 		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return Response{}, ctx.Err()
 		case <-ongoing.done:
-			return ongoing.body, ongoing.err
+			return ongoing.result, ongoing.err
 		}
 	}
 	minute := now.Truncate(time.Minute)
@@ -121,11 +126,11 @@ func (c *Client) Get(ctx context.Context, endpoint string, params url.Values, tt
 	if now.Before(c.blockedTo) || c.used >= c.credits {
 		retryAt := maxTime(c.blockedTo, minute.Add(time.Minute))
 		c.mu.Unlock()
-		return nil, RateLimitError{RetryAt: retryAt}
+		return Response{}, RateLimitError{RetryAt: retryAt}
 	}
 	if len(c.inFlight) >= maxConcurrent {
 		c.mu.Unlock()
-		return nil, ErrBusy
+		return Response{}, ErrBusy
 	}
 	c.used++
 	ongoing := &call{done: make(chan struct{})}
@@ -133,6 +138,7 @@ func (c *Client) Get(ctx context.Context, endpoint string, params url.Values, tt
 	c.mu.Unlock()
 
 	body, err := c.fetch(ctx, cacheKey)
+	result := Response{Body: body, FetchedAt: now}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -141,7 +147,7 @@ func (c *Client) Get(ctx context.Context, endpoint string, params url.Values, tt
 		c.blockedTo = maxTime(c.blockedTo, rate.RetryAt)
 	}
 	if err == nil && ttl > 0 {
-		element := c.lru.PushFront(entry{key: cacheKey, body: body, expires: c.now().Add(ttl)})
+		element := c.lru.PushFront(entry{key: cacheKey, result: result, expires: c.now().Add(ttl)})
 		c.cache[cacheKey] = element
 		if c.lru.Len() > maxCached {
 			oldest := c.lru.Back()
@@ -150,9 +156,9 @@ func (c *Client) Get(ctx context.Context, endpoint string, params url.Values, tt
 		}
 	}
 	delete(c.inFlight, cacheKey)
-	ongoing.body, ongoing.err = body, err
+	ongoing.result, ongoing.err = result, err
 	close(ongoing.done)
-	return body, err
+	return result, err
 }
 
 func (c *Client) fetch(ctx context.Context, path string) ([]byte, error) {
