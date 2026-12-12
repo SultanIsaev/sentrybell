@@ -1,0 +1,6 @@
+/.idea/
+/.env
+/.env.*
+/dist/
+/sentrybell
+/ai-transcripts/

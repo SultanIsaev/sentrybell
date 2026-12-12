@@ -1,0 +1,25 @@
+CREATE TABLE IF NOT EXISTS rules (
+    id text PRIMARY KEY,
+    user_id text NOT NULL,
+    definition jsonb NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS symbol_checkpoints (
+    symbol text PRIMARY KEY,
+    state jsonb NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    ord bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    alert_id text NOT NULL UNIQUE,
+    rule_id text NOT NULL,
+    user_id text NOT NULL,
+    symbol text NOT NULL,
+    event_seq bigint NOT NULL,
+    triggered_at text NOT NULL,
+    detected_at timestamptz NOT NULL,
+    values_at_firing jsonb NOT NULL,
+    UNIQUE (rule_id, symbol, event_seq)
+);
+
+CREATE INDEX IF NOT EXISTS alerts_user_detected_idx ON alerts (user_id, detected_at, ord);
