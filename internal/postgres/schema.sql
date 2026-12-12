@@ -35,3 +35,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS alerts_news_identity_idx
     WHERE news_item_id IS NOT NULL;
 
 ALTER TABLE rules ADD COLUMN IF NOT EXISTS crossing_start jsonb;
+
+CREATE TABLE IF NOT EXISTS daily_snapshots (
+    cache_key bytea PRIMARY KEY,
+    body bytea NOT NULL CHECK (octet_length(body) <= 262144),
+    fetched_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL,
+    status integer NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS daily_snapshots_expiry_idx ON daily_snapshots (expires_at, cache_key);

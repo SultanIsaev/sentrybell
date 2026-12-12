@@ -108,10 +108,14 @@ func TestDailyProviderFiltersOpenCandlesAndRefreshesAfterMidnight(t *testing.T) 
 			t.Fatalf("unexpected series request %s %v", endpoint, query)
 		}
 		if end := query.Get("end_date"); end != "" {
-			if end != "2026-12-12" {
+			switch end {
+			case "2026-12-11":
+				return twelvedata.Response{Body: []byte(response), FetchedAt: at}, nil
+			case "2026-12-12":
+				return twelvedata.Response{Body: []byte(`{"values":[{"datetime":"2026-12-12","close":"12.75"},{"datetime":"2026-12-11","close":"10.25"}]}`), FetchedAt: at.Add(2 * time.Second)}, nil
+			default:
 				t.Fatalf("unexpected end date %q", end)
 			}
-			return twelvedata.Response{Body: []byte(`{"values":[{"datetime":"2026-12-12","close":"12.75"},{"datetime":"2026-12-11","close":"10.25"}]}`), FetchedAt: at.Add(2 * time.Second)}, nil
 		}
 		return twelvedata.Response{Body: []byte(response), FetchedAt: at}, nil
 	}))

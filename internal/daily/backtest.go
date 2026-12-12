@@ -76,7 +76,7 @@ func (b *Backtester) Run(ctx context.Context, rule rules.Rule, days int) ([]Aler
 	if len(endpoints) > maxEndpoints {
 		return nil, engine.InputError(fmt.Sprintf("backtest supports at most %d distinct fundamental endpoints", maxEndpoints))
 	}
-	points := 64
+	points := defaultPoints
 	if days+3 > points {
 		points = 512
 	}

@@ -18,7 +18,11 @@ import (
 	"sentrybell/internal/twelvedata"
 )
 
-const seriesTTL = 45 * time.Second
+const (
+	defaultPoints = 64
+	metadataTTL   = 7 * 24 * time.Hour
+	seriesTTL     = 36 * time.Hour
+)
 
 type REST interface {
 	Get(context.Context, string, url.Values, time.Duration) (twelvedata.Response, error)
@@ -50,37 +54,37 @@ func NewProvider(rest REST) *Provider { return &Provider{rest: rest} }
 // A response cached during an open period cannot become a closed candle just
 // because a later caller's clock has crossed a date or session boundary.
 func (p *Provider) Candles(ctx context.Context, symbol string, points int, now time.Time) (History, error) {
-	data, fetched, err := p.series(ctx, "time_series", symbol, "", points, nil)
+	discovery, err := p.series(ctx, "time_series", symbol, "", 1, nil)
 	if err != nil {
 		return History{}, classifyProviderError(err, "no daily candle data is available for this symbol")
 	}
-	meta := data.Meta
+	meta := discovery.Meta
 	loc, err := meta.location()
 	if err != nil {
 		return History{}, err
 	}
-	today := now.In(loc).Format(time.DateOnly)
-	todayClosed := false
-	if fetched.In(loc).Format(time.DateOnly) < today {
-		end := now.In(loc).AddDate(0, 0, -1).Format(time.DateOnly)
-		data, _, err = p.series(ctx, "time_series", symbol, end, points, nil)
-		if err != nil {
-			return History{}, err
-		}
-	}
+	local := now.In(loc)
+	today := local.Format(time.DateOnly)
+	end := local.AddDate(0, 0, -1).Format(time.DateOnly)
 	// Crypto and forex daily rows use the provider's UTC date and only close
 	// at the next UTC day. Equity rows can close earlier on the same local date.
-	if !meta.continuous() && hasDate(data.Values, today) {
-		todayClosed, err = p.marketClosed(ctx, meta, loc, today)
+	if !meta.continuous() {
+		todayClosed, err := p.marketClosed(ctx, meta, loc, today)
 		if err != nil {
 			return History{}, err
 		}
 		if todayClosed {
-			data, _, err = p.series(ctx, "time_series", symbol, today, points, nil)
-			if err != nil {
-				return History{}, err
-			}
+			end = today
 		}
+	}
+	data, err := p.series(ctx, "time_series", symbol, end, points, nil)
+	if err != nil {
+		var unavailable twelvedata.ResponseError
+		if errors.As(err, &unavailable) && unavailable.Code == http.StatusNotFound {
+			// Discovery found the instrument, but it has no closed rows yet.
+			return History{InstrumentType: meta.Type}, nil
+		}
+		return History{}, classifyProviderError(err, "no daily candle data is available for this symbol")
 	}
 
 	candles := make([]Candle, 0, len(data.Values))
@@ -90,7 +94,7 @@ func (p *Provider) Candles(ctx context.Context, symbol string, points int, now t
 		if err != nil {
 			return History{}, err
 		}
-		if date > today || (date == today && !todayClosed) || seen[date] {
+		if date > end || seen[date] {
 			continue
 		}
 		close, ok := number(row["close"])
@@ -191,7 +195,7 @@ func (p *Provider) Indicators(ctx context.Context, symbol, end string, points in
 		if err != nil {
 			return nil, err
 		}
-		data, _, err := p.series(ctx, spec.Name, symbol, end, points, options)
+		data, err := p.series(ctx, spec.Name, symbol, end, points, options)
 		var failure twelvedata.ResponseError
 		if errors.As(err, &failure) && failure.Code == http.StatusNotFound {
 			continue // A symbol with no values for this indicator cannot match it.
@@ -269,7 +273,7 @@ func indicatorOptions(spec rules.Indicator, allowed map[string]json.RawMessage) 
 	return params, nil
 }
 
-func (p *Provider) series(ctx context.Context, endpoint, symbol, end string, points int, params url.Values) (seriesResponse, time.Time, error) {
+func (p *Provider) series(ctx context.Context, endpoint, symbol, end string, points int, params url.Values) (seriesResponse, error) {
 	if params == nil {
 		params = make(url.Values)
 	}
@@ -280,15 +284,19 @@ func (p *Provider) series(ctx context.Context, endpoint, symbol, end string, poi
 	if end != "" {
 		params.Set("end_date", end)
 	}
-	response, err := p.rest.Get(ctx, endpoint, params, seriesTTL)
+	ttl := seriesTTL
+	if end == "" {
+		ttl = metadataTTL
+	}
+	response, err := p.rest.Get(ctx, endpoint, params, ttl)
 	if err != nil {
-		return seriesResponse{}, time.Time{}, err
+		return seriesResponse{}, err
 	}
 	var data seriesResponse
 	if err := json.Unmarshal(response.Body, &data); err != nil {
-		return seriesResponse{}, time.Time{}, err
+		return seriesResponse{}, err
 	}
-	return data, response.FetchedAt, nil
+	return data, nil
 }
 
 func setInstrument(params url.Values, symbol string) {
@@ -308,15 +316,6 @@ func candleDate(row map[string]json.RawMessage) (string, error) {
 		return "", fmt.Errorf("invalid daily candle date %q", date)
 	}
 	return date, nil
-}
-
-func hasDate(rows []map[string]json.RawMessage, date string) bool {
-	for _, row := range rows {
-		if string(row["datetime"]) == strconv.Quote(date) {
-			return true
-		}
-	}
-	return false
 }
 
 func number(raw json.RawMessage) (float64, bool) {

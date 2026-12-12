@@ -18,7 +18,7 @@ func TestGenericFundamentalPathsGroupEndpointsAndKeepMissingDistinct(t *testing.
 	calls := make(map[string]int)
 	p := NewProvider(getFunc(func(_ context.Context, endpoint string, qs url.Values, ttl time.Duration) (twelvedata.Response, error) {
 		calls[endpoint]++
-		if qs.Get("symbol") != "ABC" || qs.Get("exchange") != "NYSE" || ttl != time.Hour {
+		if qs.Get("symbol") != "ABC" || qs.Get("exchange") != "NYSE" || ttl != 18*time.Hour {
 			t.Fatalf("unexpected fundamental request %s %v ttl=%s", endpoint, qs, ttl)
 		}
 		switch endpoint {

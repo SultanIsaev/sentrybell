@@ -16,7 +16,7 @@ import (
 	"sentrybell/internal/twelvedata"
 )
 
-const fundamentalsTTL = time.Hour
+const fundamentalsTTL = 18 * time.Hour
 
 // Fundamentals reads each distinct provider document once per symbol. The
 // resulting map is immutable during a backtest and shared by every candle.
