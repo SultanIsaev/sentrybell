@@ -49,12 +49,13 @@ type Tick struct {
 }
 
 type SymbolState struct {
-	LastPrice  float64                     `json:"last_price"`
-	LastTick   time.Time                   `json:"last_tick"`
-	Sequence   int64                       `json:"sequence"`
-	Matches    map[string]bool             `json:"matches"`
-	Indicators map[string]*indicator.Track `json:"indicators,omitempty"`
-	previous   price.Value
+	LastPrice     float64                     `json:"last_price"`
+	LastTick      time.Time                   `json:"last_tick"`
+	Sequence      int64                       `json:"sequence"`
+	Matches       map[string]bool             `json:"matches"`
+	Indicators    map[string]*indicator.Track `json:"indicators,omitempty"`
+	previous      price.Value
+	matchesShared bool
 }
 
 type Alert struct {
@@ -319,7 +320,7 @@ func (e *Engine) add(rule *rules.Rule) {
 			matchers[symbol] = matcher
 		}
 		hadIndicators := len(matcher.indicators) > 0
-		matcher.add(symbol, rule)
+		matcher.add(symbol, rule, e.stateForSymbol(symbol))
 		if !hadIndicators && len(matcher.indicators) > 0 {
 			e.indicatorSymbols++
 		}
@@ -360,7 +361,7 @@ func (e *Engine) Create(ctx context.Context, user string, rule rules.Rule) (stri
 	}
 	rule.ID, rule.User = rand.Text(), user
 	rule.CreatedAt = e.now().UTC().Truncate(time.Microsecond)
-	if _, _, crossing := rule.Compiled.PriceCrossing(); crossing && rule.IsStream() {
+	if _, indexed := rule.Compiled.PriceThreshold(); indexed && rule.IsStream() {
 		rule.CrossingStart = make(map[string]int64, len(rule.Symbols))
 		for _, symbol := range rule.Symbols {
 			var sequence int64
@@ -463,7 +464,7 @@ func (e *Engine) Delete(ctx context.Context, user, id string) error {
 			_, seen := state.Matches[id]
 			if seen || len(rule.StreamIndicators) > 0 {
 				next := beginState(state)
-				delete(next.Matches, id)
+				next.removeMatch(id)
 				if len(rule.StreamIndicators) > 0 {
 					configs := make(seriesConfigs)
 					for _, remaining := range e.bySymbol[symbol] {
@@ -586,6 +587,9 @@ func (e *Engine) validateOrder(ticks []Tick) error {
 
 func (e *Engine) applyStates(changed map[string]*SymbolState) {
 	for symbol, state := range changed {
+		if matcher := e.matchersForSymbol(symbol)[symbol]; matcher != nil && state != nil {
+			matcher.commitInitialObservations(state.Sequence)
+		}
 		if !strings.HasPrefix(symbol, rules.EvalPrefix) {
 			states := e.marketShards[marketShardIndex(symbol)].states
 			if state == nil {

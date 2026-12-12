@@ -17,7 +17,9 @@ func beginState(previous *SymbolState) *SymbolState {
 		return &SymbolState{}
 	}
 	copy := *previous
-	copy.Matches = maps.Clone(previous.Matches)
+	// The committed map remains immutable. A staged batch clones it only
+	// when a rule's truth actually changes.
+	copy.matchesShared = previous.Matches != nil
 	if len(previous.Indicators) > 0 {
 		copy.Indicators = make(map[string]*indicator.Track, len(previous.Indicators))
 		for interval, track := range previous.Indicators {
@@ -25,6 +27,31 @@ func beginState(previous *SymbolState) *SymbolState {
 		}
 	}
 	return &copy
+}
+
+func (s *SymbolState) writableMatches() {
+	if s.matchesShared {
+		s.Matches = maps.Clone(s.Matches)
+		s.matchesShared = false
+	}
+	if s.Matches == nil {
+		s.Matches = make(map[string]bool)
+	}
+}
+
+func (s *SymbolState) setMatch(id string, matches bool) {
+	if previous, seen := s.Matches[id]; seen && previous == matches {
+		return
+	}
+	s.writableMatches()
+	s.Matches[id] = matches
+}
+
+func (s *SymbolState) removeMatch(id string) {
+	if _, exists := s.Matches[id]; exists {
+		s.writableMatches()
+		delete(s.Matches, id)
+	}
 }
 
 func makeAlertID(rule, symbol string, sequence int64) string {
@@ -89,14 +116,16 @@ func matchTick(state *SymbolState, matcher *symbolMatcher, tick Tick, alerts []A
 			return nil, failed
 		}
 	}
-	if len(matcher.generic) > 0 && state.Matches == nil {
-		state.Matches = make(map[string]bool)
+	if matcher.lowerClosed != nil || matcher.upperClosed != nil {
+		if !matcher.staticTransitions(state, current, incoming, fire) {
+			return nil, failed
+		}
 	}
 	for _, rule := range matcher.generic {
 		matched, seen := state.Matches[rule.ID]
 		previous := rules.Observation{Price: state.LastPrice, Valid: seen, Indicators: previousIndicators}
 		next := rule.Compiled.Match(previous, current)
-		state.Matches[rule.ID] = next
+		state.setMatch(rule.ID, next)
 		if !matched && next && !fire(rule) {
 			return nil, failed
 		}

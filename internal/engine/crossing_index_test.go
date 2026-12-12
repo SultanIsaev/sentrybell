@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -76,5 +77,89 @@ func TestIndexedCrossingRequiresItsOwnBaselineAfterRestart(t *testing.T) {
 	if err := restarted.ApplyEval(t.Context(), []Tick{observe("EVAL:X", 10, 300), observe("EVAL:X", 11, 300)}); err != nil ||
 		len(repo.alerts) != 1 || repo.alerts[0].RuleID != id {
 		t.Fatalf("rearmed equality crossing: %+v, %v", repo.alerts, err)
+	}
+}
+
+func TestIndexedComparisonsMatchReferenceAtEqualityAndAfterRestart(t *testing.T) {
+	e, repo := newTestEngine(t)
+	const symbol = "EVAL:STATIC"
+	if err := e.ApplyEval(t.Context(), []Tick{observe(symbol, 11, 100)}); err != nil {
+		t.Fatal(err)
+	}
+	values := []float64{11, 11, 10, 9.999999999, 10, 10.000000001, 12, 9, 10, 11}
+	want := make(map[string][]int64)
+	for _, op := range []string{"gt", "gte", "lt", "lte"} {
+		for _, reversed := range []bool{false, true} {
+			left, right := `{"price":{}}`, `{"value":10}`
+			if reversed {
+				left, right = right, left
+			}
+			id := addTestRule(t, e, fmt.Sprintf(`{"left":%s,"op":%q,"right":%s}`, left, op, right), symbol)
+			condition := repo.rules[id].Compiled
+			wasTrue := false
+			for i, value := range values {
+				next := condition.Match(rules.Observation{}, rules.Observation{Price: value, Valid: true})
+				if next && !wasTrue {
+					want[id] = append(want[id], int64(i+2))
+				}
+				wasTrue = next
+			}
+		}
+	}
+	var ticks []Tick
+	for i, value := range values {
+		ticks = append(ticks, observe(symbol, value, 101+i))
+	}
+	if err := e.ApplyEval(t.Context(), ticks[:5]); err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	// Emulate older stored rules with checkpoints but no activation metadata.
+	for id, rule := range repo.rules {
+		rule.CrossingStart = nil
+		repo.rules[id] = rule
+	}
+	restarted, err := New(t.Context(), repo, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.Close)
+	if err := restarted.ApplyEval(t.Context(), ticks[5:]); err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string][]int64)
+	for _, alert := range repo.alerts {
+		got[alert.RuleID] = append(got[alert.RuleID], alert.Sequence)
+	}
+	for id, expected := range want {
+		if !slices.Equal(got[id], expected) {
+			t.Errorf("rule %s fired at %v, want %v", id, got[id], expected)
+		}
+	}
+}
+
+func TestIndexedComparisonRetainsCommittedTruthAndFirstTickOnRollback(t *testing.T) {
+	e, repo := newTestEngine(t)
+	const symbol = "EVAL:ROLLBACK"
+	const condition = `{"left":{"price":{}},"op":"gte","right":{"value":10}}`
+	first := addTestRule(t, e, condition, symbol)
+	if err := e.ApplyEval(t.Context(), []Tick{observe(symbol, 10, 100)}); err != nil {
+		t.Fatal(err)
+	}
+	second := addTestRule(t, e, condition, symbol)
+	rollback := errors.New("known rollback")
+	repo.fail = rollback
+	batch := []Tick{observe(symbol, 9, 200), observe(symbol, 10, 300)}
+	if err := e.ApplyEval(t.Context(), batch); !errors.Is(err, rollback) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	checkpoint := repo.states[symbol]
+	if checkpoint.Sequence != 1 || !checkpoint.Matches[first] || checkpoint.Matches[second] || len(repo.alerts) != 1 {
+		t.Fatalf("rollback changed the committed state: %+v, %+v", checkpoint, repo.alerts)
+	}
+	repo.fail = nil
+	if err := e.ApplyEval(t.Context(), []Tick{observe(symbol, 10, 400)}); err != nil ||
+		len(repo.alerts) != 2 || repo.alerts[1].RuleID != second || repo.alerts[1].Sequence != 2 {
+		t.Fatalf("the pending rule must fire at its first committed observation: %+v, %v", repo.alerts, err)
 	}
 }

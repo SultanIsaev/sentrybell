@@ -224,6 +224,7 @@ func (e *Engine) applyMarketBatch(shard *marketShard, work []marketWork) {
 			committedAt := time.Now()
 			for symbol, state := range change.States {
 				shard.states[symbol] = state
+				shard.matchers[symbol].commitInitialObservations(state.Sequence)
 			}
 			e.accepted.Add(uint64(count))
 			for _, job := range accepted[:count] {

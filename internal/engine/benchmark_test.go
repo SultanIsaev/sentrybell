@@ -70,10 +70,40 @@ func BenchmarkThresholdMatcherNoFiring(b *testing.B) {
 		}
 		rule.ID = fmt.Sprint(i)
 		rule.CrossingStart = map[string]int64{"BENCH": 1}
-		matcher.add("BENCH", &rule)
+		matcher.add("BENCH", &rule, nil)
 	}
 	state := &SymbolState{}
 	tick := Tick{Symbol: "BENCH", Time: time.Unix(1_797_000_000, 0).UTC()}
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		tick.Price = 10 + float64(i%2)
+		if alerts, err := matchTick(state, &matcher, tick, nil, time.Now); err != nil || len(alerts) != 0 {
+			b.Fatalf("out-of-range thresholds matched: %v, %v", alerts, err)
+		}
+	}
+}
+
+func BenchmarkStaticThresholdNoFiring(b *testing.B) {
+	var matcher symbolMatcher
+	for i := range 1024 {
+		rule, err := rules.Compile(rules.Definition{
+			Name: "price threshold", Symbols: []string{"BENCH"},
+			Condition: json.RawMessage(fmt.Sprintf(
+				`{"left":{"price":{}},"op":"gt","right":{"value":%d}}`, i+100)),
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		rule.ID = fmt.Sprint(i)
+		rule.CrossingStart = map[string]int64{"BENCH": 1}
+		matcher.add("BENCH", &rule, nil)
+	}
+	tick := Tick{Symbol: "BENCH", Price: 10, Time: time.Unix(1_797_000_000, 0).UTC()}
+	state := &SymbolState{}
+	if alerts, err := matchTick(state, &matcher, tick, nil, time.Now); err != nil || len(alerts) != 0 {
+		b.Fatalf("initial price matched: %v, %v", alerts, err)
+	}
+	matcher.commitInitialObservations(state.Sequence)
 	b.ReportAllocs()
 	for i := 0; b.Loop(); i++ {
 		tick.Price = 10 + float64(i%2)
