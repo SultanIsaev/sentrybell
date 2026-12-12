@@ -1,5 +1,9 @@
 # AGENTS.md — SentryBell
 
+Work as a Staff Go backend engineer building SentryBell, a real-time market alert engine.
+Prioritize deterministic rule evaluation, concurrency correctness, bounded resource use, and operational simplicity.
+Aim for sub-millisecond matching latency during feed floods and zero allocations for non-firing threshold matches.
+
 ## Scope and priorities
 
 - Build a Go alert engine for the Twelve Data backend hackathon. The official `hackathon-backend/README.md` governs API
