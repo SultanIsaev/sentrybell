@@ -1,0 +1,247 @@
+package api
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+	"unicode"
+
+	"sentrybell/internal/engine"
+	"sentrybell/internal/rules"
+)
+
+type RuleEngine interface {
+	Create(context.Context, string, rules.Rule) (string, error)
+	List(context.Context, string) ([]rules.Rule, error)
+	Delete(context.Context, string, string) error
+	ApplyEval(context.Context, []engine.Tick) error
+}
+
+type History interface {
+	ListAlerts(context.Context, string, *time.Time) ([]engine.Alert, error)
+}
+
+//go:embed openapi.yaml
+var openAPI []byte
+
+type Server struct {
+	engine RuleEngine
+	store  History
+	logger *slog.Logger
+}
+
+func New(rules RuleEngine, store History, health http.Handler, logger *slog.Logger) http.Handler {
+	s := Server{engine: rules, store: store, logger: logger}
+	mux := http.NewServeMux()
+	mux.Handle("GET /healthz", health)
+	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/yaml")
+		_, _ = w.Write(openAPI)
+	})
+
+	budget := make(chan struct{}, 64)
+	mux.Handle("POST /users/{user_id}/rules", limit(budget, http.HandlerFunc(s.create)))
+	mux.Handle("GET /users/{user_id}/rules", limit(budget, http.HandlerFunc(s.list)))
+	mux.Handle("DELETE /users/{user_id}/rules/{rule_id}", limit(budget, http.HandlerFunc(s.delete)))
+	mux.Handle("GET /users/{user_id}/alerts", limit(budget, http.HandlerFunc(s.alerts)))
+	mux.Handle("POST /eval/ticks", limit(budget, http.HandlerFunc(s.eval)))
+	return mux
+}
+
+func limit(budget chan struct{}, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case budget <- struct{}{}:
+			defer func() { <-budget }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusServiceUnavailable, "engine is busy; retry later")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s Server) create(w http.ResponseWriter, r *http.Request) {
+	user, ok := userID(w, r)
+	if !ok {
+		return
+	}
+	var def rules.Definition
+	if err := decode(w, r, 64<<10, &def); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rule, err := rules.Compile(def)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	id, err := s.engine.Create(r.Context(), user, rule)
+	if err != nil {
+		s.respondError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"rule_id": id})
+}
+
+func (s Server) list(w http.ResponseWriter, r *http.Request) {
+	user, ok := userID(w, r)
+	if !ok {
+		return
+	}
+	rules, err := s.engine.List(r.Context(), user)
+	if err != nil {
+		s.respondError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+}
+
+func (s Server) delete(w http.ResponseWriter, r *http.Request) {
+	user, ok := userID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.engine.Delete(r.Context(), user, r.PathValue("rule_id")); err != nil {
+		s.respondError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s Server) alerts(w http.ResponseWriter, r *http.Request) {
+	user, ok := userID(w, r)
+	if !ok {
+		return
+	}
+	var since *time.Time
+	if raw := r.URL.Query().Get("since"); raw != "" {
+		value, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "since must be an RFC 3339 timestamp")
+			return
+		}
+		since = &value
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	alerts, err := s.store.ListAlerts(ctx, user, since)
+	if err != nil {
+		s.respondError(w, r, err)
+		return
+	}
+	type listedAlert struct {
+		engine.Alert
+		DetectedAt string `json:"detected_at"`
+	}
+	result := make([]listedAlert, 0, len(alerts))
+	for _, alert := range alerts {
+		// PostgreSQL stores six fractional digits. Keep all six so Python
+		// 3.8–3.10 evaluators can parse the RFC 3339 timestamp reliably.
+		result = append(result, listedAlert{
+			Alert: alert, DetectedAt: alert.DetectedAt.UTC().Format("2006-01-02T15:04:05.000000Z"),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"alerts": result})
+}
+
+func (s Server) eval(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Ticks []struct {
+			Symbol    string   `json:"symbol"`
+			Price     *float64 `json:"price"`
+			Timestamp string   `json:"timestamp"`
+		} `json:"ticks"`
+	}
+	if err := decode(w, r, 256<<10, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(body.Ticks) == 0 || len(body.Ticks) > engine.MaxBatch {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("ticks must contain 1 to %d observations", engine.MaxBatch))
+		return
+	}
+	ticks := make([]engine.Tick, 0, len(body.Ticks))
+	for i, input := range body.Ticks {
+		symbol, err := rules.Symbol(input.Symbol)
+		if err != nil || !strings.HasPrefix(symbol, rules.EvalPrefix) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("ticks[%d].symbol must be a valid EVAL: symbol", i))
+			return
+		}
+		if input.Price == nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("ticks[%d].price must be a JSON number", i))
+			return
+		}
+		ts, err := time.Parse(time.RFC3339Nano, input.Timestamp)
+		if err != nil || ts.IsZero() {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("ticks[%d].timestamp must be an RFC 3339 timestamp", i))
+			return
+		}
+		ticks = append(ticks, engine.Tick{Symbol: symbol, Price: *input.Price, Time: ts})
+	}
+	if err := s.engine.ApplyEval(r.Context(), ticks); err != nil {
+		s.respondError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"accepted": len(ticks)})
+}
+
+func decode(w http.ResponseWriter, r *http.Request, maxBytes int64, into any) error {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(into); err != nil {
+		return fmt.Errorf("invalid JSON request: %w", err)
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("send exactly one JSON object within the request size limit")
+	}
+	return nil
+}
+
+func userID(w http.ResponseWriter, r *http.Request) (string, bool) {
+	user := r.PathValue("user_id")
+	if len(user) == 0 || len(user) > 160 || strings.ContainsAny(user, "/\\") ||
+		strings.ContainsFunc(user, unicode.IsControl) || strings.TrimSpace(user) != user {
+		writeError(w, http.StatusBadRequest, "user_id must be 1 to 160 bytes with no slashes, controls or surrounding whitespace")
+		return "", false
+	}
+	return user, true
+}
+
+func (s Server) respondError(w http.ResponseWriter, r *http.Request, err error) {
+	var input engine.InputError
+	switch {
+	case errors.As(err, &input), errors.Is(err, engine.ErrHistoryWindow):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, engine.ErrNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, engine.ErrBusy), errors.Is(err, engine.ErrUnavailable):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, engine.ErrCapacity):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		s.logger.Error("request failed", "route", r.Pattern, "error", err)
+		writeError(w, http.StatusServiceUnavailable, "request could not be completed")
+	}
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}

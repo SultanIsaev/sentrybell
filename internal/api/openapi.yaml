@@ -1,0 +1,221 @@
+openapi: 3.1.0
+info:
+  title: SentryBell
+  version: 0.1.0
+  description: Price alerts from live and evaluator ticks. Daily indicator definitions can be stored for compatibility with the grading API.
+paths:
+  /users/{user_id}/rules:
+    parameters:
+      - $ref: '#/components/parameters/UserID'
+    post:
+      operationId: createRule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuleDefinition'
+      responses:
+        '201':
+          description: Rule is durable and active for evaluation if it uses stream operands.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rule_id]
+                properties:
+                  rule_id: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    get:
+      operationId: listRules
+      responses:
+        '200':
+          description: Rules belonging to the requested user.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rules]
+                properties:
+                  rules:
+                    type: array
+                    items: {$ref: '#/components/schemas/Rule'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /users/{user_id}/rules/{rule_id}:
+    parameters:
+      - $ref: '#/components/parameters/UserID'
+      - name: rule_id
+        in: path
+        required: true
+        schema: {type: string}
+    delete:
+      operationId: deleteRule
+      responses:
+        '204': {description: Rule deleted. Historical alerts are retained.}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {description: User has no rule with that ID.}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /users/{user_id}/alerts:
+    parameters:
+      - $ref: '#/components/parameters/UserID'
+      - name: since
+        in: query
+        description: Inclusive detected_at lower bound.
+        schema: {type: string, format: date-time}
+    get:
+      operationId: listAlerts
+      responses:
+        '200':
+          description: Committed alerts, oldest detection first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [alerts]
+                properties:
+                  alerts:
+                    type: array
+                    items: {$ref: '#/components/schemas/Alert'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /eval/ticks:
+    post:
+      operationId: evaluateTicks
+      description: Evaluates ticks in request order. A 400 leaves all symbols unchanged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [ticks]
+              properties:
+                ticks:
+                  type: array
+                  minItems: 1
+                  maxItems: 1024
+                  items: {$ref: '#/components/schemas/Tick'}
+      responses:
+        '200':
+          description: All ticks evaluated and alerts committed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted]
+                properties:
+                  accepted: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+components:
+  parameters:
+    UserID:
+      name: user_id
+      in: path
+      required: true
+      schema: {type: string, minLength: 1, maxLength: 160}
+  responses:
+    BadRequest:
+      description: Invalid input.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unavailable:
+      description: Request could not complete within engine or storage limits.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+    RuleDefinition:
+      type: object
+      additionalProperties: false
+      required: [name, symbols, condition]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 200}
+        symbols:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items: {type: string}
+        condition: {$ref: '#/components/schemas/Condition'}
+    Rule:
+      type: object
+      required: [rule_id, name, symbols, condition]
+      properties:
+        rule_id: {type: string}
+        name: {type: string}
+        symbols: {type: array, items: {type: string}}
+        condition: {$ref: '#/components/schemas/Condition'}
+    Condition:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [all]
+          properties:
+            all: {$ref: '#/components/schemas/Branches'}
+        - type: object
+          additionalProperties: false
+          required: [any]
+          properties:
+            any: {$ref: '#/components/schemas/Branches'}
+        - type: object
+          additionalProperties: false
+          required: [left, op, right]
+          properties:
+            left: {$ref: '#/components/schemas/Operand'}
+            op: {enum: [gt, gte, lt, lte, crosses_above, crosses_below]}
+            right: {$ref: '#/components/schemas/Operand'}
+    Branches:
+      type: array
+      minItems: 1
+      items: {$ref: '#/components/schemas/Condition'}
+    Operand:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [price]
+          properties:
+            price: {type: object, maxProperties: 0}
+        - type: object
+          additionalProperties: false
+          required: [value]
+          properties:
+            value: {type: number}
+        - type: object
+          additionalProperties: false
+          required: [indicator]
+          properties:
+            indicator:
+              type: object
+              description: Stored as a daily definition and excluded from live evaluation.
+              required: [name, interval]
+              properties:
+                name: {type: string, minLength: 1}
+                interval: {const: 1day}
+                time_period: {type: integer, minimum: 1}
+    Tick:
+      type: object
+      additionalProperties: false
+      required: [symbol, price, timestamp]
+      properties:
+        symbol: {type: string, pattern: '^EVAL:.+'}
+        price: {type: number}
+        timestamp: {type: string, format: date-time}
+    Alert:
+      type: object
+      required: [alert_id, rule_id, symbol, triggered_at, detected_at, values]
+      properties:
+        alert_id: {type: string}
+        rule_id: {type: string}
+        symbol: {type: string}
+        triggered_at: {type: string, format: date-time}
+        detected_at: {type: string, format: date-time}
+        values: {type: object}
