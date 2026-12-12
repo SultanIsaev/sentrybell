@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"sentrybell/internal/price"
 	"sentrybell/internal/rules"
 )
 
@@ -50,6 +50,7 @@ type SymbolState struct {
 	LastTick  time.Time       `json:"last_tick"`
 	Sequence  int64           `json:"sequence"`
 	Matches   map[string]bool `json:"matches"`
+	previous  price.Value
 }
 
 type Alert struct {
@@ -94,6 +95,7 @@ type Engine struct {
 	byUser        map[string]map[string]*rules.Rule
 	bySymbol      map[string][]*rules.Rule
 	byNewsSymbol  map[string][]*rules.Rule
+	matchers      map[string]*symbolMatcher
 	states        map[string]*SymbolState
 	ruleCount     int
 	evalSymbols   int
@@ -116,7 +118,7 @@ func New(ctx context.Context, store Store) (*Engine, error) {
 		store: store, now: time.Now, waiters: make(chan struct{}, 64),
 		gate: make(chan struct{}, 1), failed: make(chan struct{}),
 		byUser: make(map[string]map[string]*rules.Rule), bySymbol: make(map[string][]*rules.Rule),
-		states: states, byNewsSymbol: make(map[string][]*rules.Rule),
+		states: states, byNewsSymbol: make(map[string][]*rules.Rule), matchers: make(map[string]*symbolMatcher),
 	}
 	if e.states == nil {
 		e.states = make(map[string]*SymbolState)
@@ -124,7 +126,8 @@ func New(ctx context.Context, store Store) (*Engine, error) {
 	for i := range definitions {
 		e.add(&definitions[i])
 	}
-	for symbol := range e.states {
+	for symbol, state := range e.states {
+		state.previous = price.FromFloat(state.LastPrice)
 		if strings.HasPrefix(symbol, rules.EvalPrefix) {
 			e.evalSymbols++
 		}
@@ -225,6 +228,12 @@ func (e *Engine) add(rule *rules.Rule) {
 			e.marketSymbols++
 		}
 		e.bySymbol[symbol] = append(e.bySymbol[symbol], rule)
+		matcher := e.matchers[symbol]
+		if matcher == nil {
+			matcher = &symbolMatcher{}
+			e.matchers[symbol] = matcher
+		}
+		matcher.add(symbol, rule)
 	}
 }
 
@@ -251,6 +260,16 @@ func (e *Engine) Create(ctx context.Context, user string, rule rules.Rule) (stri
 	}
 	rule.ID, rule.User = rand.Text(), user
 	rule.CreatedAt = e.now().UTC().Truncate(time.Microsecond)
+	if _, _, crossing := rule.Compiled.PriceCrossing(); crossing && rule.IsStream() {
+		rule.CrossingStart = make(map[string]int64, len(rule.Symbols))
+		for _, symbol := range rule.Symbols {
+			var sequence int64
+			if state := e.states[symbol]; state != nil {
+				sequence = state.Sequence
+			}
+			rule.CrossingStart[symbol] = sequence + 1
+		}
+	}
 	if err := e.commit(ctx, Change{Create: &rule}); err != nil {
 		return "", err
 	}
@@ -341,6 +360,11 @@ func (e *Engine) Delete(ctx context.Context, user, id string) error {
 	previousMarketSymbols := e.marketSymbols
 	if rule.IsStream() {
 		for _, symbol := range rule.Symbols {
+			matcher := e.matchers[symbol]
+			matcher.remove(symbol, rule)
+			if matcher.empty() {
+				delete(e.matchers, symbol)
+			}
 			remaining := slices.DeleteFunc(e.bySymbol[symbol], func(candidate *rules.Rule) bool { return candidate.ID == id })
 			if len(remaining) > 0 {
 				e.bySymbol[symbol] = remaining
@@ -384,37 +408,13 @@ func (e *Engine) apply(ctx context.Context, ticks []Tick, eval bool) error {
 	for _, tick := range ticks {
 		state := change.States[tick.Symbol]
 		if state == nil {
-			state = &SymbolState{Matches: make(map[string]bool)}
-			if previous := e.states[tick.Symbol]; previous != nil {
-				state.LastPrice, state.Sequence = previous.LastPrice, previous.Sequence
-				maps.Copy(state.Matches, previous.Matches)
-			}
+			state = beginState(e.states[tick.Symbol])
 			change.States[tick.Symbol] = state
 		}
-		state.Sequence++
-		current := rules.Observation{Price: tick.Price, Valid: true}
-		for _, rule := range e.bySymbol[tick.Symbol] {
-			matched, seen := state.Matches[rule.ID]
-			previous := rules.Observation{Price: state.LastPrice, Valid: seen}
-			next := rule.Compiled.Match(previous, current)
-			state.Matches[rule.ID] = next
-			if matched || !next {
-				continue
-			}
-			if len(change.Alerts) == maxBatchAlerts {
-				return ErrCapacity
-			}
-			values, err := json.Marshal(rule.Compiled.Values(current))
-			if err != nil {
-				return err
-			}
-			change.Alerts = append(change.Alerts, Alert{
-				ID:     rule.ID + "/" + tick.Symbol + "/" + strconv.FormatInt(state.Sequence, 10),
-				RuleID: rule.ID, User: rule.User, Symbol: tick.Symbol, Sequence: state.Sequence,
-				TriggeredAt: tick.Time.UTC(), DetectedAt: e.now().UTC().Truncate(time.Microsecond), Values: values,
-			})
+		change.Alerts, err = matchTick(state, e.matchers[tick.Symbol], tick, change.Alerts, e.now)
+		if err != nil {
+			return err
 		}
-		state.LastTick, state.LastPrice = tick.Time.UTC(), tick.Price
 	}
 	e.evalNS.Add(uint64(time.Since(start)))
 	if err := e.commit(ctx, change); err != nil {

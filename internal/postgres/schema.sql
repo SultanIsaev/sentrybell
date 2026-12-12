@@ -33,3 +33,5 @@ ALTER TABLE alerts ALTER COLUMN event_seq DROP NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS alerts_news_identity_idx
     ON alerts (rule_id, symbol, news_item_id)
     WHERE news_item_id IS NOT NULL;
+
+ALTER TABLE rules ADD COLUMN IF NOT EXISTS crossing_start jsonb;

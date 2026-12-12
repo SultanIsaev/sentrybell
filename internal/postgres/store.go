@@ -65,7 +65,7 @@ func (s *Store) Close() {
 }
 
 func (s *Store) Load(ctx context.Context) ([]rules.Rule, map[string]*engine.SymbolState, error) {
-	ruleRows, err := s.owner.Query(ctx, "SELECT id, user_id, definition, created_at FROM rules ORDER BY id")
+	ruleRows, err := s.owner.Query(ctx, "SELECT id, user_id, definition, created_at, crossing_start FROM rules ORDER BY id")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -73,11 +73,12 @@ func (s *Store) Load(ctx context.Context) ([]rules.Rule, map[string]*engine.Symb
 		var def rules.Definition
 		var id, user string
 		var createdAt time.Time
-		if err := row.Scan(&id, &user, &def, &createdAt); err != nil {
+		var crossingStart map[string]int64
+		if err := row.Scan(&id, &user, &def, &createdAt, &crossingStart); err != nil {
 			return rules.Rule{}, err
 		}
 		rule, err := rules.Compile(def)
-		rule.ID, rule.User, rule.CreatedAt = id, user, createdAt.UTC()
+		rule.ID, rule.User, rule.CreatedAt, rule.CrossingStart = id, user, createdAt.UTC(), crossingStart
 		return rule, err
 	})
 	if err != nil {
@@ -118,7 +119,7 @@ func (s *Store) Apply(ctx context.Context, change engine.Change) error {
 
 	var batch pgx.Batch
 	if rule := change.Create; rule != nil {
-		batch.Queue("INSERT INTO rules (id, user_id, definition, created_at) VALUES ($1, $2, $3, $4)", rule.ID, rule.User, rule.Definition, rule.CreatedAt)
+		batch.Queue("INSERT INTO rules (id, user_id, definition, created_at, crossing_start) VALUES ($1, $2, $3, $4, $5)", rule.ID, rule.User, rule.Definition, rule.CreatedAt, rule.CrossingStart)
 	}
 	if rule := change.Delete; rule != nil {
 		batch.Queue("DELETE FROM rules WHERE user_id = $1 AND id = $2", rule.User, rule.ID)

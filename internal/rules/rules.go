@@ -24,11 +24,12 @@ type Definition struct {
 type Rule struct {
 	ID string `json:"rule_id"`
 	Definition
-	User      string         `json:"-"`
-	Compiled  *Condition     `json:"-"`
-	Daily     bool           `json:"-"`
-	News      *NewsCondition `json:"-"`
-	CreatedAt time.Time      `json:"-"`
+	User          string           `json:"-"`
+	Compiled      *Condition       `json:"-"`
+	Daily         bool             `json:"-"`
+	News          *NewsCondition   `json:"-"`
+	CreatedAt     time.Time        `json:"-"`
+	CrossingStart map[string]int64 `json:"-"`
 }
 
 func (r Rule) IsStream() bool { return !r.Daily && r.News == nil }
