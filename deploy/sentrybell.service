@@ -1,0 +1,22 @@
+[Unit]
+Description=SentryBell market alert engine
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=exec
+User=sentrybell
+Group=sentrybell
+ExecStart=/opt/sentrybell/current/sentrybell
+EnvironmentFile=/etc/sentrybell/sentrybell.env
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=25s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
