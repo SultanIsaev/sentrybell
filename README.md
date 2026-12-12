@@ -14,7 +14,7 @@ export SENTRYBELL_DATABASE_URL='postgres://sentrybell@127.0.0.1/sentrybell?sslmo
 
 Set `TWELVE_DATA_API_KEY` in the process environment to connect to Twelve Data. `TWELVE_DATA_WS_URL` can point at a WebSocket test provider. When neither variable is set, the service accepts eval ticks and reports `feed_enabled: false`. The HTTP default is `127.0.0.1:8080`, overridable through `SENTRYBELL_HTTP_ADDR`.
 
-- `GET /healthz` reports readiness, feed activity, and aggregate queue, timing, and persistence counters.
+- `GET /healthz` reports readiness, feed activity, daily refresh progress, the REST credit budget, and aggregate queue, timing, and persistence counters.
 - `GET /openapi.yaml` describes the graded API and recursive rule schema.
 - `POST /users/{user_id}/rules` accepts a rule definition.
 - `GET /users/{user_id}/alerts?since=...` returns committed history ordered by `detected_at`. Include a narrower `since` when more than 10,000 rows match.
@@ -57,7 +57,11 @@ Daily indicator definitions use `interval: "1day"` and support Twelve Data param
 
 Use a field operand such as `{"field":"earnings.earnings.0.eps_actual"}` or `{"field":"statistics.valuations_metrics.trailing_pe"}`. The first component names the Twelve Data endpoint. The rest select JSON object keys and zero-based array indices. Endpoint-named response wrappers can be written explicitly or omitted when the first key is absent at the top level. Each symbol gets one snapshot of current values for the entire backtest, including its initial lookback bars. Missing and nonnumeric values make the containing comparison false. The instrument type determines whether issuer earnings apply, so funds can use fund statistics while their issuer earnings stay unavailable.
 
-The engine shares one 610-credit REST budget per UTC minute across backtests, stream warm-up, and news polling. Each upstream call spends one credit under the hackathon contract. A bounded cache and in-flight coalescing share candle, indicator, catalog, market-state, and fundamental responses across users. Fundamental documents are cached for up to one hour and decoded once per endpoint in each symbol's snapshot. A provider `429` blocks new REST calls until the next minute. WebSocket subscriptions consume a separate provider allowance.
+The engine shares 610 REST credits per UTC minute across backtests, stream warm-up, daily refresh, and news polling. Each upstream call spends one credit under the hackathon contract. Daily refresh and news use up to 500 credits and six of eight concurrent REST slots, leaving the rest available to foreground requests. A provider `429` pauses new requests from both groups until the next UTC minute. Backtests can use cached data during the pause. A cold request propagates the next eligible minute in `Retry-After`. WebSocket subscriptions use a separate allowance.
+
+Four workers refresh active backtest inputs, with five minutes between sweeps. The catalog hands over immutable rule snapshots before any provider I/O. Workers group candles per symbol, fundamentals per symbol and endpoint, and indicators by their provider query. Price-only market rules are also eligible for backtests and can share preloaded candles. A refresh worker waits at the credit boundary and resumes the same symbol. The backtest route admits up to 256 requests with at most 16 executing at once and one 12-second deadline for waiting and execution.
+
+Backtests and the refresher share PostgreSQL snapshots and in-flight requests. Candle queries use the latest eligible closed date as their upper bound. Indicator queries use the last actual candle date. If the provider has yet to publish a row for the requested candle date, the engine uses the latest available closed observation and rechecks within the next refresh cycles after a 20-minute cache lifetime. Fundamental snapshots expire after 18 hours and are decoded once per endpoint during a backtest. The cache prunes expired entries and caps retained rows at 65,536 on each sweep. Snapshots can be reused after a process restart.
 
 ## News and earnings
 
@@ -84,10 +88,14 @@ The official evaluator passed on the public HTTPS release with the hackathon Twe
 
 The public evaluator has no Level 4 section. An independent check compared 180 indicator outputs to Twelve Data on the same closed BTC/USD candles at all three stream intervals. A public API replay of 9,219 ticks rebuilt those candles and checked all ten alert outputs per interval. Max relative error was 0.00000014%, inside the 0.5% requirement. A live BTC/USD rule confirmed that its SMA was ready on a source tick after REST warm-up. After SIGKILL, the open candle and EMA state recovered from PostgreSQL, and a repeated tick at the next candle boundary produced exactly one alert.
 
-Independent checks cover multi-symbol atomic rejection, visibility after acknowledgment, nanosecond event time, inclusive history filtering, dynamic indicator crossings, missing indicator observations, zero-based fundamental indices, the live statistics endpoint, missing ETF earnings, and rearming after restart. The latest stream regression measured 60.203 s median and 60.250 s maximum from source timestamp to detection, so it does not verify Level 5 latency.
+Independent checks cover multi-symbol atomic rejection, visibility after acknowledgment, nanosecond event time, inclusive history filtering, dynamic indicator crossings, missing indicator observations, zero-based fundamental indices, the live statistics endpoint, missing ETF earnings, and rearming after restart. The Level 7 release's stream regression measured 56.083 s median and 56.876 s maximum from source timestamp to detection. Level 5 latency remains unverified.
 
 ## Local load verification
 
 A local run drove 6,144 provider-style WebSocket ticks at about 5,000 ticks/s through PostgreSQL with 256 users, 2,048 rules, and 256 symbols. All 3,072 expected alerts were present in history. Across 384 alerts sampled on 32 WebSocket clients, source-to-durable-delivery latency was 1.32 ms at p50 and 3.90 ms at p99. The engine reported zero market rejections, persistence failures, dispatcher drops, and slow-client drops in that run. This measures a generated workload on one machine.
 
 On the same machine, the in-memory benchmark with 1,024 thresholds outside the swept range went from 150–154 μs per tick to 4.0–4.2 μs through the new queues. The isolated threshold matcher took about 65 ns with zero allocations. Each stable alert ID took about 50 ns with one allocation.
+
+The public evaluator has no Level 7 section. The independent refresh test runs four workers over 2,048 instruments shared by 256 users. One cold sweep fetched 10,242 responses, including two distinct fundamental endpoints per instrument. With the clock fixed, the second sweep used the same snapshots and made zero upstream requests. Separate checks cover the last closed trading day through a weekend and session close, fundamental expiration, persistence across PostgreSQL store reopen, and 2,440 charged requests across four simulated minutes with a provider `429` test.
+
+On public HTTPS, 32 concurrent backtests matched the exact last closed BTC/USD candle returned by live Twelve Data, dated 2026-12-11. The thousands-of-instruments run used a simulated provider.

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -77,8 +79,8 @@ func TestRefreshTargetsShareRESTAcrossThousandsOfInstruments(t *testing.T) {
 			}
 		},
 	}
-	snapshots := &Snapshots{rest: upstream, store: make(refreshTestStore), now: upstream.now}
-	refresher := &Refresher{data: NewProvider(snapshots), now: upstream.now}
+	snapshots := &Snapshots{rest: upstream, store: &refreshTestStore{}, now: upstream.now}
+	refresher := &Refresher{data: NewProvider(snapshots), now: upstream.now, logger: slog.New(slog.DiscardHandler)}
 	targets := refreshTargets(definitions)
 	if len(targets) != symbols {
 		t.Fatalf("%d users yielded %d refresh targets, want %d", users, len(targets), symbols)
@@ -87,9 +89,15 @@ func TestRefreshTargetsShareRESTAcrossThousandsOfInstruments(t *testing.T) {
 		if len(target.indicators) != 1 || len(target.fields) != 2 || !slices.Contains(target.fields, earnings) {
 			t.Fatalf("refresh plan for %s does not merge rule dependencies: indicators=%v fields=%v", target.symbol, target.indicators, target.fields)
 		}
-		if err := refresher.refresh(t.Context(), target); err != nil {
-			t.Fatalf("refresh %s: %v", target.symbol, err)
-		}
+	}
+	refresher.runRound(t.Context(), targets)
+	coldCalls := upstream.fetches()
+	refresher.runRound(t.Context(), targets)
+	if stats := refresher.Stats(); stats.Completed != 2*symbols || stats.Failed != 0 {
+		t.Fatalf("two refresh rounds: %+v", stats)
+	}
+	if warmCalls := upstream.fetches(); warmCalls != coldCalls {
+		t.Fatalf("warm sweep spent %d extra calls", warmCalls-coldCalls)
 	}
 	for endpoint, want := range map[string]int{
 		"time_series": 2 * symbols, "sma": symbols, "statistics": symbols, "earnings": symbols,
@@ -138,7 +146,7 @@ func TestRefreshKeepsLatestTradingDayAndFreshFundamentals(t *testing.T) {
 			return "{}"
 		}
 	}}
-	store := make(refreshTestStore)
+	store := &refreshTestStore{}
 	scenarios := []struct {
 		name, latest, market string
 		at                   time.Time
@@ -213,6 +221,7 @@ func refreshTestCandle(date, field string, value float64) string {
 // refreshTestREST models short-lived cache hits for the exchange state call.
 // The transport credit limiter and backoff are tested in twelvedata.
 type refreshTestREST struct {
+	mu    sync.Mutex
 	clock time.Time
 	fetch func(string, url.Values) string
 	cache map[string]twelvedata.Response
@@ -222,6 +231,8 @@ type refreshTestREST struct {
 func (r *refreshTestREST) now() time.Time { return r.clock }
 
 func (r *refreshTestREST) Get(_ context.Context, endpoint string, qs url.Values, ttl time.Duration) (twelvedata.Response, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.cache == nil {
 		r.cache = make(map[string]twelvedata.Response)
 		r.calls = make(map[string]int)
@@ -244,25 +255,37 @@ func (r *refreshTestREST) fetches() int {
 	return total
 }
 
-type refreshTestStore map[[32]byte]Snapshot
+type refreshTestStore struct {
+	mu   sync.Mutex
+	data map[[32]byte]Snapshot
+}
 
-func (s refreshTestStore) ReadSnapshot(_ context.Context, key [32]byte, now time.Time) (Snapshot, error) {
-	snapshot := s[key]
+func (s *refreshTestStore) ReadSnapshot(_ context.Context, key [32]byte, now time.Time) (Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snapshot := s.data[key]
 	if !now.Before(snapshot.ExpiresAt) {
 		return Snapshot{}, nil
 	}
 	return snapshot, nil
 }
 
-func (s refreshTestStore) WriteSnapshot(_ context.Context, key [32]byte, snapshot Snapshot) error {
-	s[key] = snapshot
+func (s *refreshTestStore) WriteSnapshot(_ context.Context, key [32]byte, snapshot Snapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data == nil {
+		s.data = make(map[[32]byte]Snapshot)
+	}
+	s.data[key] = snapshot
 	return nil
 }
 
-func (s refreshTestStore) PruneSnapshots(_ context.Context, now time.Time) error {
-	for key, snapshot := range s {
+func (s *refreshTestStore) PruneSnapshots(_ context.Context, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, snapshot := range s.data {
 		if !now.Before(snapshot.ExpiresAt) {
-			delete(s, key)
+			delete(s.data, key)
 		}
 	}
 	return nil
