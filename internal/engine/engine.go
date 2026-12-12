@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"sentrybell/internal/indicator"
+	"sentrybell/internal/latency"
 	"sentrybell/internal/price"
 	"sentrybell/internal/rules"
 )
@@ -41,9 +42,10 @@ type InputError string
 func (e InputError) Error() string { return string(e) }
 
 type Tick struct {
-	Symbol string
-	Price  float64
-	Time   time.Time
+	Symbol     string
+	Price      float64
+	Time       time.Time
+	ReceivedAt time.Time
 }
 
 type SymbolState struct {
@@ -64,6 +66,7 @@ type Alert struct {
 	TriggeredAt time.Time       `json:"triggered_at"`
 	DetectedAt  time.Time       `json:"detected_at"`
 	Values      json.RawMessage `json:"values"`
+	ReceivedAt  time.Time       `json:"-"`
 }
 
 type Change struct {
@@ -85,15 +88,20 @@ type AlertPublisher interface {
 }
 
 type Stats struct {
-	Accepted     uint64 `json:"accepted_ticks"`
-	Stale        uint64 `json:"stale_market_ticks"`
-	Busy         uint64 `json:"queue_rejections"`
-	Failures     uint64 `json:"persistence_failures"`
-	QueueNS      uint64 `json:"queue_wait_ns_total"`
-	EvalNS       uint64 `json:"evaluation_ns_total"`
-	CommitNS     uint64 `json:"persistence_ns_total"`
-	Commits      uint64 `json:"persistence_operations"`
-	MarketFailed uint64 `json:"market_ticks_failed"`
+	Accepted         uint64           `json:"accepted_ticks"`
+	Stale            uint64           `json:"stale_market_ticks"`
+	Busy             uint64           `json:"queue_rejections"`
+	Failures         uint64           `json:"persistence_failures"`
+	QueueNS          uint64           `json:"queue_wait_ns_total"`
+	EvalNS           uint64           `json:"evaluation_ns_total"`
+	CommitNS         uint64           `json:"persistence_ns_total"`
+	Commits          uint64           `json:"persistence_operations"`
+	MarketFailed     uint64           `json:"market_ticks_failed"`
+	MarketQueue      latency.Snapshot `json:"market_queue"`
+	MarketEvaluation latency.Snapshot `json:"market_evaluation_per_batch"`
+	WriterQueue      latency.Snapshot `json:"writer_queue"`
+	Transaction      latency.Snapshot `json:"transaction"`
+	MarketDurable    latency.Snapshot `json:"market_receive_to_durable"`
 }
 
 type Engine struct {
@@ -134,6 +142,11 @@ type Engine struct {
 	commitNS         atomic.Uint64
 	commits          atomic.Uint64
 	marketFailed     atomic.Uint64
+	marketQueue      latency.Histogram
+	marketEvaluation latency.Histogram
+	writerQueue      latency.Histogram
+	transaction      latency.Histogram
+	marketDurable    latency.Histogram
 }
 
 func New(ctx context.Context, store Store, publisher AlertPublisher, warmup Warmup) (*Engine, error) {
@@ -210,6 +223,8 @@ func (e *Engine) Stats() Stats {
 		Accepted: e.accepted.Load(), Stale: e.stale.Load(), Busy: e.busy.Load(), Failures: e.failures.Load(),
 		QueueNS: e.queueNS.Load(), EvalNS: e.evalNS.Load(), CommitNS: e.commitNS.Load(),
 		Commits: e.commits.Load(), MarketFailed: e.marketFailed.Load(),
+		MarketQueue: e.marketQueue.Snapshot(), MarketEvaluation: e.marketEvaluation.Snapshot(),
+		WriterQueue: e.writerQueue.Snapshot(), Transaction: e.transaction.Snapshot(), MarketDurable: e.marketDurable.Snapshot(),
 	}
 }
 
@@ -273,7 +288,7 @@ func (e *Engine) acquire(ctx context.Context) (func(), error) {
 func (e *Engine) commit(change Change) error {
 	// Active commands retain ownership until persistence has a definite
 	// result, even if an HTTP client disconnects after admission.
-	req := writeRequest{change: change, reply: make(chan error, 1)}
+	req := writeRequest{change: change, reply: make(chan error, 1), queuedAt: time.Now()}
 	e.writes <- req
 	return <-req.reply
 }

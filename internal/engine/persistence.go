@@ -12,8 +12,9 @@ import (
 const MaxAlertsPerCommit = maxBatchAlerts * 2
 
 type writeRequest struct {
-	change Change
-	reply  chan error
+	change   Change
+	reply    chan error
+	queuedAt time.Time
 }
 
 // All PostgreSQL writes use one bounded queue. Unrelated market shards can
@@ -66,6 +67,11 @@ func (e *Engine) runWriter() {
 			}
 		}
 
+		started := time.Now()
+		e.writerQueue.Observe(started.Sub(first.queuedAt))
+		for _, job := range coalesced {
+			e.writerQueue.Observe(started.Sub(job.queuedAt))
+		}
 		err := e.persist(combined)
 		first.reply <- err
 		for _, job := range coalesced {
@@ -93,7 +99,9 @@ func (e *Engine) persist(change Change) error {
 		// checkpoints and firing IDs. An uncertain commit requires reload.
 		alerts, err = e.store.Apply(ctx, change)
 	}
-	e.commitNS.Add(uint64(time.Since(started)))
+	elapsed := time.Since(started)
+	e.commitNS.Add(uint64(elapsed))
+	e.transaction.Observe(elapsed)
 	e.commits.Add(1)
 	if err == nil && e.publisher != nil && len(alerts) > 0 {
 		e.publisher.Publish(alerts)

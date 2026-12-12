@@ -79,6 +79,7 @@ func matchTick(state *SymbolState, matcher *symbolMatcher, tick Tick, alerts []A
 			ID:     makeAlertID(rule.ID, tick.Symbol, state.Sequence),
 			RuleID: rule.ID, User: rule.User, Symbol: tick.Symbol, Sequence: state.Sequence,
 			TriggeredAt: tick.Time.UTC(), DetectedAt: now().UTC().Truncate(time.Microsecond), Values: values,
+			ReceivedAt: tick.ReceivedAt,
 		})
 		return true
 	}

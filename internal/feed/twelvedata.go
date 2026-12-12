@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"sentrybell/internal/engine"
+	"sentrybell/internal/latency"
 )
 
 const DefaultURL = "wss://ws.twelvedata.com/v1/quotes/price"
@@ -39,13 +40,15 @@ type Feed struct {
 	ticks     atomic.Uint64
 	rejected  atomic.Uint64
 	sessions  atomic.Uint64
+	sourceAge latency.Histogram
 }
 
 type Stats struct {
-	Connected bool   `json:"connected"`
-	Ticks     uint64 `json:"ticks"`
-	Rejected  uint64 `json:"rejected_frames_or_ticks"`
-	Sessions  uint64 `json:"sessions"`
+	Connected bool             `json:"connected"`
+	Ticks     uint64           `json:"ticks"`
+	Rejected  uint64           `json:"rejected_frames_or_ticks"`
+	Sessions  uint64           `json:"sessions"`
+	SourceAge latency.Snapshot `json:"source_to_receive"`
 }
 
 type instrument struct {
@@ -60,6 +63,7 @@ type message struct {
 	Timestamp json.Number  `json:"timestamp"`
 	Price     *float64     `json:"price"`
 	Fails     []instrument `json:"fails"`
+	received  time.Time
 }
 
 type command struct {
@@ -70,7 +74,7 @@ type command struct {
 }
 
 func (f *Feed) Stats() Stats {
-	return Stats{f.connected.Load(), f.ticks.Load(), f.rejected.Load(), f.sessions.Load()}
+	return Stats{f.connected.Load(), f.ticks.Load(), f.rejected.Load(), f.sessions.Load(), f.sourceAge.Snapshot()}
 }
 
 func (f *Feed) Run(ctx context.Context, consumer Consumer) {
@@ -205,6 +209,7 @@ func (f *Feed) read(ctx context.Context, conn *websocket.Conn, out chan<- messag
 			f.rejected.Add(1)
 			continue
 		}
+		frame.received = time.Now()
 		select {
 		case <-ctx.Done():
 			return
@@ -238,7 +243,8 @@ func (f *Feed) applyPrice(ctx context.Context, consumer Consumer, frame message,
 		if !sent[symbol] {
 			continue
 		}
-		tick := engine.Tick{Symbol: symbol, Price: *frame.Price, Time: at}
+		tick := engine.Tick{Symbol: symbol, Price: *frame.Price, Time: at, ReceivedAt: frame.received}
+		f.sourceAge.Observe(frame.received.Sub(at))
 		for {
 			err := consumer.EnqueueMarket(ctx, tick)
 			switch {

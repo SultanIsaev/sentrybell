@@ -12,6 +12,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"sentrybell/internal/engine"
+	"sentrybell/internal/latency"
 )
 
 const (
@@ -32,13 +33,15 @@ type Hub struct {
 
 	dispatchDrops atomic.Uint64
 	slowDrops     atomic.Uint64
+	delivered     latency.Histogram
 }
 
 type Stats struct {
-	Clients       int    `json:"clients"`
-	Queued        int    `json:"queued"`
-	DispatchDrops uint64 `json:"dispatch_drops"`
-	SlowDrops     uint64 `json:"slow_client_drops"`
+	Clients       int              `json:"clients"`
+	Queued        int              `json:"queued"`
+	DispatchDrops uint64           `json:"dispatch_drops"`
+	SlowDrops     uint64           `json:"slow_client_drops"`
+	Delivered     latency.Snapshot `json:"market_receive_to_websocket"`
 }
 
 func New() *Hub {
@@ -77,7 +80,7 @@ func (h *Hub) Run(ctx context.Context) {
 func (h *Hub) Stats() Stats {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return Stats{Clients: h.clients, Queued: len(h.queue), DispatchDrops: h.dispatchDrops.Load(), SlowDrops: h.slowDrops.Load()}
+	return Stats{Clients: h.clients, Queued: len(h.queue), DispatchDrops: h.dispatchDrops.Load(), SlowDrops: h.slowDrops.Load(), Delivered: h.delivered.Snapshot()}
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -111,6 +114,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			if err != nil {
 				return
+			}
+			if !alert.ReceivedAt.IsZero() {
+				h.delivered.Observe(time.Since(alert.ReceivedAt))
 			}
 		}
 	}

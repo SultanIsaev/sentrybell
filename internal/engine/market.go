@@ -183,7 +183,9 @@ func (e *Engine) applyMarketBatch(shard *marketShard, work []marketWork) {
 	count := 0
 	var batchErr error
 	for _, job := range work {
-		e.queueNS.Add(uint64(started.Sub(job.at)))
+		wait := started.Sub(job.at)
+		e.queueNS.Add(uint64(wait))
+		e.marketQueue.Observe(wait)
 		tick := job.tick
 		matcher := shard.matchers[tick.Symbol]
 		if matcher == nil {
@@ -210,17 +212,25 @@ func (e *Engine) applyMarketBatch(shard *marketShard, work []marketWork) {
 		}
 		change.Alerts, batchErr = matchTick(state, matcher, tick, change.Alerts, e.now)
 	}
-	e.evalNS.Add(uint64(time.Since(started)))
+	evaluated := time.Since(started)
+	e.evalNS.Add(uint64(evaluated))
+	e.marketEvaluation.Observe(evaluated)
 	if count == 0 {
 		return
 	}
 	if batchErr == nil {
 		batchErr = e.commit(change)
 		if batchErr == nil {
+			committedAt := time.Now()
 			for symbol, state := range change.States {
 				shard.states[symbol] = state
 			}
 			e.accepted.Add(uint64(count))
+			for _, job := range accepted[:count] {
+				if !job.tick.ReceivedAt.IsZero() {
+					e.marketDurable.Observe(committedAt.Sub(job.tick.ReceivedAt))
+				}
+			}
 		}
 	}
 	if batchErr != nil {
