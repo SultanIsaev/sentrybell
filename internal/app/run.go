@@ -19,6 +19,7 @@ import (
 	"sentrybell/internal/news"
 	"sentrybell/internal/postgres"
 	"sentrybell/internal/twelvedata"
+	"sentrybell/internal/webui"
 )
 
 func Run(ctx context.Context, logger *slog.Logger) error {
@@ -89,7 +90,7 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 		})
 	}), hub, logger)
 	server := &http.Server{
-		Addr: addr, Handler: handler, ReadHeaderTimeout: 3 * time.Second,
+		Addr: addr, Handler: webui.Mount(handler), ReadHeaderTimeout: 3 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second,
 	}
 	serverDone := make(chan error, 1)

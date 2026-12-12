@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f7fb">
+  <title>SentryBell | Market alerts</title>
+  <link rel="stylesheet" href="/ui/styles.css">
+  <script defer src="/ui/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true"><i></i></span>SentryBell</a>
+      <nav class="navigation" aria-label="Workspace">
+        <a href="#overview" data-nav="overview"><span aria-hidden="true">▦</span>Overview</a>
+        <a href="#rules" data-nav="rules"><span aria-hidden="true">☷</span>Active rules</a>
+        <a href="#history" data-nav="history"><span aria-hidden="true">◷</span>Alert history</a>
+      </nav>
+    </aside>
+    <div class="workspace">
+      <header class="topbar">
+        <div class="stream-status"><span id="live-dot" class="dot"></span><span id="live-label">Connecting live updates</span></div>
+        <button id="open-workspace" class="button quiet" type="button"><span class="avatar" aria-hidden="true">W</span><span id="workspace-label">Workspace</span><span aria-hidden="true">⌄</span></button>
+      </header>
+      <main id="main">
+        <div class="heading">
+          <div><h1 id="page-title">Overview</h1><p id="page-description">Manage your market alerts and see what fired.</p></div>
+          <button type="button" class="button primary" data-action="create"><span aria-hidden="true">＋</span> New rule</button>
+        </div>
+        <div id="notice" class="notice" role="status" hidden></div>
+        <noscript><p class="notice">Enable JavaScript to manage rules and view alerts.</p></noscript>
+        <div id="content" aria-busy="true"><div class="panel loading">Loading workspace…</div></div>
+      </main>
+    </div>
+  </div>
+
+  <dialog id="rule-dialog" class="drawer" aria-labelledby="rule-title">
+    <form id="rule-form" novalidate>
+      <header class="dialog-header"><div><h2 id="rule-title">New rule</h2><p>Choose what should trigger an alert.</p></div><button class="button icon" type="button" data-close="rule-dialog" aria-label="Close">×</button></header>
+      <div class="dialog-body">
+        <div class="form-row"><label for="rule-name">Rule name</label><input id="rule-name" name="name" maxlength="200" placeholder="BTC breakout" required></div>
+        <div class="form-row"><label for="rule-symbols">Symbols</label><input id="rule-symbols" name="symbols" placeholder="BTC/USD, ETH/USD" required aria-describedby="symbols-hint"><small id="symbols-hint">Separate symbols with commas.</small></div>
+        <div class="form-row"><label for="rule-type">Watch for</label><select id="rule-type" name="type"><option value="price">Price</option><option value="indicator">Technical indicator</option><option value="fundamental">Fundamental field</option><option value="news">Company news</option><option value="advanced">Custom condition (JSON)</option></select></div>
+        <div id="condition-fields"></div>
+        <div id="condition-preview" class="condition-preview" aria-live="polite"></div>
+        <p id="rule-error" class="inline-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-footer"><button class="button secondary" type="button" data-close="rule-dialog">Cancel</button><button class="button primary" type="submit" id="save-rule">Create rule</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="workspace-dialog" class="modal" aria-labelledby="workspace-title">
+    <form id="workspace-form">
+      <header class="dialog-header"><h2 id="workspace-title">Open workspace</h2><button class="button icon" type="button" data-close="workspace-dialog" aria-label="Close">×</button></header>
+      <div class="dialog-body"><div class="form-row"><label for="workspace-id">Workspace ID</label><input id="workspace-id" name="workspace" maxlength="160" required aria-describedby="workspace-hint"><small id="workspace-hint">Use the same ID on another device to open these rules. An ID is not a password.</small></div><p id="workspace-error" class="inline-error" role="alert" hidden></p></div>
+      <footer class="dialog-footer"><button class="button secondary" type="button" data-close="workspace-dialog">Cancel</button><button class="button primary" type="submit">Open workspace</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="delete-dialog" class="modal" aria-labelledby="delete-title">
+    <form id="delete-form">
+      <header class="dialog-header"><h2 id="delete-title">Delete rule?</h2><button class="button icon" type="button" data-close="delete-dialog" aria-label="Close">×</button></header>
+      <div class="dialog-body"><p id="delete-summary"></p><p id="delete-error" class="inline-error" role="alert" hidden></p></div>
+      <footer class="dialog-footer"><button class="button secondary" type="button" data-close="delete-dialog">Cancel</button><button id="delete-button" class="button danger" type="submit">Delete rule</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="backtest-dialog" class="drawer" aria-labelledby="backtest-title">
+    <form id="backtest-form">
+      <header class="dialog-header"><div><h2>Run backtest</h2><p id="backtest-title"></p></div><button class="button icon" type="button" data-close="backtest-dialog" aria-label="Close">×</button></header>
+      <div class="dialog-body"><div class="form-row"><label for="backtest-days">Trading days</label><input id="backtest-days" type="number" min="1" max="365" value="30" required></div><div id="backtest-result" aria-live="polite"></div></div>
+      <footer class="dialog-footer"><button class="button secondary" type="button" data-close="backtest-dialog">Close</button><button id="backtest-button" class="button primary" type="submit">Run backtest</button></footer>
+    </form>
+  </dialog>
+</body>
+</html>
