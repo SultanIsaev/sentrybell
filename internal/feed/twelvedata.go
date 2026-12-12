@@ -1,9 +1,11 @@
 package feed
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
@@ -17,10 +19,11 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"sentrybell/internal/engine"
-	"sentrybell/internal/rules"
 )
 
 const DefaultURL = "wss://ws.twelvedata.com/v1/quotes/price"
+
+const maxRetainedBuffer = 64 << 10
 
 type Consumer interface {
 	Subscriptions() []string
@@ -188,13 +191,17 @@ func (f *Feed) session(parent context.Context, consumer Consumer) {
 }
 
 func (f *Feed) read(ctx context.Context, conn *websocket.Conn, out chan<- message) {
+	var buffer bytes.Buffer
 	for {
-		kind, data, err := conn.Read(ctx)
+		kind, reader, err := conn.Reader(ctx)
 		if err != nil {
 			return
 		}
-		var frame message
-		if kind != websocket.MessageText || json.Unmarshal(data, &frame) != nil || frame.Event == "" {
+		frame, valid, err := readFrame(&buffer, reader, kind == websocket.MessageText)
+		if err != nil {
+			return
+		}
+		if !valid {
 			f.rejected.Add(1)
 			continue
 		}
@@ -206,15 +213,29 @@ func (f *Feed) read(ctx context.Context, conn *websocket.Conn, out chan<- messag
 	}
 }
 
+// Typed JSON fields own their data, so callers may reuse the buffer as
+// soon as decoding returns, even if a decoded frame is still queued.
+func readFrame(buffer *bytes.Buffer, reader io.Reader, text bool) (message, bool, error) {
+	buffer.Reset()
+	if _, err := buffer.ReadFrom(reader); err != nil {
+		return message{}, false, err
+	}
+	var frame message
+	valid := text && json.Unmarshal(buffer.Bytes(), &frame) == nil && frame.Event != ""
+	if buffer.Cap() > maxRetainedBuffer {
+		*buffer = bytes.Buffer{}
+	}
+	return frame, valid, nil
+}
+
 func (f *Feed) applyPrice(ctx context.Context, consumer Consumer, frame message, sent map[string]bool) bool {
 	at, ok := unixTime(frame.Timestamp.String())
 	if !ok || frame.Price == nil {
 		f.rejected.Add(1)
 		return true
 	}
-	for _, name := range instrumentNames(frame.instrument) {
-		symbol, err := rules.Symbol(name)
-		if err != nil || strings.HasPrefix(symbol, rules.EvalPrefix) || !sent[symbol] {
+	for _, symbol := range instrumentNames(frame.instrument) {
+		if !sent[symbol] {
 			continue
 		}
 		tick := engine.Tick{Symbol: symbol, Price: *frame.Price, Time: at}
@@ -245,11 +266,11 @@ func (f *Feed) applyPrice(ctx context.Context, consumer Consumer, frame message,
 }
 
 func instrumentNames(item instrument) []string {
-	base := strings.ToUpper(item.Symbol)
+	base := strings.ToUpper(strings.TrimSpace(item.Symbol))
 	if item.Exchange == "" {
 		return []string{base}
 	}
-	return []string{base, base + ":" + strings.ToUpper(item.Exchange)}
+	return []string{base, base + ":" + strings.ToUpper(strings.TrimSpace(item.Exchange))}
 }
 
 func unixTime(input string) (time.Time, bool) {
