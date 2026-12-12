@@ -173,7 +173,7 @@ func (r *Refresher) retry(ctx context.Context, target refreshTarget) error {
 func (r *Refresher) refresh(ctx context.Context, target refreshTarget) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	history, err := r.data.Candles(ctx, target.symbol, defaultPoints, r.now())
+	history, err := r.data.Candles(ctx, target.symbol, standardHistoryPoints, r.now())
 	if err != nil {
 		return err
 	}
@@ -192,7 +192,7 @@ func (r *Refresher) refresh(ctx context.Context, target refreshTarget) error {
 	}
 	last := history.Candles[len(history.Candles)-1].Date
 	for _, spec := range target.indicators {
-		_, err := r.data.Indicators(ctx, target.symbol, last, defaultPoints, []rules.Indicator{spec})
+		_, err := r.data.Indicators(ctx, target.symbol, last, standardHistoryPoints, []rules.Indicator{spec})
 		if refreshDeferred(err) {
 			return err
 		}

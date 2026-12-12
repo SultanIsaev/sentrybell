@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"reflect"
 	"testing"
@@ -72,13 +73,47 @@ func TestBacktestPrimesRootBeforeWindowAndNeverFetchesEvalSymbols(t *testing.T) 
 	}
 }
 
-type historyStub struct {
-	candles      map[string][]Candle
-	indicators   map[string]map[string]float64
-	expectedSpec rules.Indicator
+func TestBacktestSelectsSharedHistorySize(t *testing.T) {
+	rule, err := rules.Compile(rules.Definition{
+		Name: "test", Symbols: []string{"ABC"},
+		Condition: json.RawMessage(`{"left":{"price":{}},"op":"gt","right":{"indicator":{"name":"sma","interval":"1day","time_period":20}}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name       string
+		days       int
+		wantPoints int
+	}{
+		{"fits standard history", 61, standardHistoryPoints},
+		{"requires extended history", 62, extendedHistoryPoints},
+		{"maximum days", MaxDays, extendedHistoryPoints},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data := historyStub{
+				candles:        map[string][]Candle{"ABC": {{"2026-12-07", 10}}},
+				expectedSpec:   rule.Compiled.Indicators()[0],
+				expectedPoints: test.wantPoints,
+			}
+			if _, err := New(data).Run(t.Context(), rule, test.days); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }
 
-func (s historyStub) Candles(_ context.Context, symbol string, _ int, _ time.Time) (History, error) {
+type historyStub struct {
+	candles        map[string][]Candle
+	indicators     map[string]map[string]float64
+	expectedSpec   rules.Indicator
+	expectedPoints int
+}
+
+func (s historyStub) Candles(_ context.Context, symbol string, points int, _ time.Time) (History, error) {
+	if s.expectedPoints != 0 && points != s.expectedPoints {
+		return History{}, fmt.Errorf("candle request has %d points, want %d", points, s.expectedPoints)
+	}
 	return History{Candles: s.candles[symbol]}, nil
 }
 
@@ -86,7 +121,10 @@ func (s historyStub) Fundamentals(context.Context, string, string, []rules.Field
 	return nil, errors.New("unexpected fundamental request")
 }
 
-func (s historyStub) Indicators(_ context.Context, symbol, end string, _ int, specs []rules.Indicator) (map[rules.Indicator]map[string]float64, error) {
+func (s historyStub) Indicators(_ context.Context, symbol, end string, points int, specs []rules.Indicator) (map[rules.Indicator]map[string]float64, error) {
+	if s.expectedPoints != 0 && points != s.expectedPoints {
+		return nil, fmt.Errorf("indicator request has %d points, want %d", points, s.expectedPoints)
+	}
 	if len(specs) != 1 || specs[0] != s.expectedSpec || end != "2026-12-07" {
 		return nil, errors.New("unexpected indicator query")
 	}

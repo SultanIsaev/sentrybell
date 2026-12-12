@@ -19,9 +19,8 @@ import (
 )
 
 const (
-	defaultPoints = 64
-	metadataTTL   = 7 * 24 * time.Hour
-	seriesTTL     = 36 * time.Hour
+	metadataTTL = 7 * 24 * time.Hour
+	seriesTTL   = 36 * time.Hour
 )
 
 type REST interface {

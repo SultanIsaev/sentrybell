@@ -18,6 +18,13 @@ const (
 	maxEndpoints  = 16
 )
 
+const (
+	standardHistoryPoints = 64
+	extendedHistoryPoints = 512
+	backtestWarmupCandles = 2
+	openCandleAllowance   = 1 // Leave room for a provider row filtered as still open.
+)
+
 type Candle struct {
 	Date  string
 	Close float64
@@ -76,14 +83,16 @@ func (b *Backtester) Run(ctx context.Context, rule rules.Rule, days int) ([]Aler
 	if len(endpoints) > maxEndpoints {
 		return nil, engine.InputError(fmt.Sprintf("backtest supports at most %d distinct fundamental endpoints", maxEndpoints))
 	}
-	points := defaultPoints
-	if days+3 > points {
-		points = 512
+	// Use fixed request sizes so backtests can share cached history.
+	historyPoints := standardHistoryPoints
+	candlesNeeded := days + backtestWarmupCandles + openCandleAllowance
+	if candlesNeeded > standardHistoryPoints {
+		historyPoints = extendedHistoryPoints
 	}
 	now := b.now()
 	alerts := make([]Alert, 0)
 	for _, symbol := range rule.Symbols {
-		history, err := b.data.Candles(ctx, symbol, points, now)
+		history, err := b.data.Candles(ctx, symbol, historyPoints, now)
 		if err != nil {
 			return nil, fmt.Errorf("%s candles: %w", symbol, err)
 		}
@@ -93,7 +102,7 @@ func (b *Backtester) Run(ctx context.Context, rule rules.Rule, days int) ([]Aler
 		}
 		var series map[rules.Indicator]map[string]float64
 		if len(specs) > 0 {
-			series, err = b.data.Indicators(ctx, symbol, candles[len(candles)-1].Date, points, specs)
+			series, err = b.data.Indicators(ctx, symbol, candles[len(candles)-1].Date, historyPoints, specs)
 			if err != nil {
 				return nil, fmt.Errorf("%s indicators: %w", symbol, err)
 			}
@@ -120,7 +129,7 @@ func evaluate(symbol string, condition *rules.Condition, candles []Candle, serie
 	first := max(0, len(candles)-days)
 	// Two warm-up bars establish the previous operands and root truth even
 	// when a branch crosses on the bar immediately before the window.
-	start := max(0, first-2)
+	start := max(0, first-backtestWarmupCandles)
 	var previous rules.Observation
 	var wasTrue bool
 	var alerts []Alert
