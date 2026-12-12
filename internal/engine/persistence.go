@@ -85,14 +85,17 @@ func (e *Engine) persist(change Change) error {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(e.writerCtx, 5*time.Second)
 	defer cancel()
-	err := e.store.Apply(ctx, change)
+	alerts, err := e.store.Apply(ctx, change)
 	if err != nil && change.market && ctx.Err() == nil && !errors.Is(err, ErrCommitUnknown) {
 		// Transactions with a known rollback can be retried with the same
 		// checkpoints and firing IDs. An uncertain commit requires reload.
-		err = e.store.Apply(ctx, change)
+		alerts, err = e.store.Apply(ctx, change)
 	}
 	e.commitNS.Add(uint64(time.Since(started)))
 	e.commits.Add(1)
+	if err == nil && e.publisher != nil && len(alerts) > 0 {
+		e.publisher.Publish(alerts)
+	}
 	if err != nil {
 		e.failures.Add(1)
 		if errors.Is(err, ErrCommitUnknown) {

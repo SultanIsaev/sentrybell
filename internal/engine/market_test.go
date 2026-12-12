@@ -18,14 +18,14 @@ type blockedMarketStore struct {
 	blocked bool // owned by the persistence worker
 }
 
-func (s *blockedMarketStore) Apply(ctx context.Context, change Change) error {
+func (s *blockedMarketStore) Apply(ctx context.Context, change Change) ([]Alert, error) {
 	if change.market && !s.blocked {
 		s.blocked = true
 		close(s.entered)
 		select {
 		case <-s.release:
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
 	return s.memoryStore.Apply(ctx, change)
@@ -36,7 +36,7 @@ func TestIndependentShardsMatchWhilePersistenceIsBlocked(t *testing.T) {
 		memoryStore: &memoryStore{rules: make(map[string]rules.Rule), states: make(map[string]*SymbolState)},
 		entered:     make(chan struct{}), release: make(chan struct{}),
 	}
-	e, err := New(t.Context(), store)
+	e, err := New(t.Context(), store, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,5 +107,36 @@ func await(t *testing.T, signal <-chan struct{}) {
 	case <-signal:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for an engine milestone")
+	}
+}
+
+type publishedAlerts chan Alert
+
+func (p publishedAlerts) Publish(alerts []Alert) {
+	for _, alert := range alerts {
+		p <- alert
+	}
+}
+
+func TestDeliveryFollowsConfirmedCommit(t *testing.T) {
+	repo := &memoryStore{rules: make(map[string]rules.Rule), states: make(map[string]*SymbolState)}
+	publisher := make(publishedAlerts, 2)
+	e, err := New(t.Context(), repo, publisher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Close)
+	addTestRule(t, e, `{"left":{"price":{}},"op":"gt","right":{"value":10}}`, "EVAL:X")
+	firing := []Tick{observe("EVAL:X", 11, 100)}
+	repo.fail = errors.New("rollback")
+	if err := e.ApplyEval(t.Context(), firing); !errors.Is(err, repo.fail) || len(publisher) != 0 {
+		t.Fatalf("rollback published a notification: %v", err)
+	}
+	repo.fail = nil
+	if err := e.ApplyEval(t.Context(), firing); err != nil {
+		t.Fatal(err)
+	}
+	if len(publisher) != 1 || len(repo.alerts) != 1 || (<-publisher).ID != repo.alerts[0].ID {
+		t.Fatal("committed alert was not published")
 	}
 }

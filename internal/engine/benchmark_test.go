@@ -13,7 +13,7 @@ func BenchmarkNoFiringMarketTick(b *testing.B) {
 	for _, size := range []int{32, 1024} {
 		b.Run(fmt.Sprintf("rules=%d", size), func(b *testing.B) {
 			store := &memoryStore{rules: make(map[string]rules.Rule), states: make(map[string]*SymbolState)}
-			e, err := New(b.Context(), store)
+			e, err := New(b.Context(), store, nil)
 			if err != nil {
 				b.Fatal(err)
 			}

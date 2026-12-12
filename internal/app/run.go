@@ -13,6 +13,7 @@ import (
 
 	"sentrybell/internal/api"
 	"sentrybell/internal/daily"
+	"sentrybell/internal/delivery"
 	"sentrybell/internal/engine"
 	"sentrybell/internal/feed"
 	"sentrybell/internal/news"
@@ -50,13 +51,24 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 		return err
 	}
 	defer store.Close()
-	e, err := engine.New(startup, store)
+	hub := delivery.New()
+	e, err := engine.New(startup, store, hub)
 	cancel()
 	if err != nil {
 		return err
 	}
 
-	defer e.Close()
+	hubCtx, stopHub := context.WithCancel(context.Background())
+	hubDone := make(chan struct{})
+	go func() {
+		defer close(hubDone)
+		hub.Run(hubCtx)
+	}()
+	defer func() {
+		e.Close()
+		stopHub()
+		<-hubDone
+	}()
 	market := &feed.Feed{URL: wsURL, APIKey: key, Logger: logger}
 	var ready atomic.Bool
 	ready.Store(true)
@@ -70,9 +82,9 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ready": ready.Load(), "feed_enabled": enableFeed, "feed": market.Stats(),
-			"news_enabled": key != "", "news": newsFeed.Stats(), "engine": e.Stats(),
+			"news_enabled": key != "", "news": newsFeed.Stats(), "engine": e.Stats(), "delivery": hub.Stats(),
 		})
-	}), logger)
+	}), hub, logger)
 	server := &http.Server{
 		Addr: addr, Handler: handler, ReadHeaderTimeout: 3 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second,

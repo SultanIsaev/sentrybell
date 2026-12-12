@@ -76,7 +76,11 @@ type Change struct {
 
 type Store interface {
 	Load(context.Context) ([]rules.Rule, map[string]*SymbolState, error)
-	Apply(context.Context, Change) error
+	Apply(context.Context, Change) ([]Alert, error)
+}
+
+type AlertPublisher interface {
+	Publish([]Alert)
 }
 
 type Stats struct {
@@ -93,6 +97,7 @@ type Stats struct {
 
 type Engine struct {
 	store         Store
+	publisher     AlertPublisher
 	now           func() time.Time
 	waiters       chan struct{}
 	gate          chan struct{}
@@ -128,14 +133,14 @@ type Engine struct {
 	marketFailed  atomic.Uint64
 }
 
-func New(ctx context.Context, store Store) (*Engine, error) {
+func New(ctx context.Context, store Store, publisher AlertPublisher) (*Engine, error) {
 	definitions, states, err := store.Load(ctx)
 	if err != nil {
 		return nil, err
 	}
 	writerCtx, stopWriter := context.WithCancel(context.Background())
 	e := &Engine{
-		store: store, now: time.Now, waiters: make(chan struct{}, 64),
+		store: store, publisher: publisher, now: time.Now, waiters: make(chan struct{}, 64),
 		gate: make(chan struct{}, 1), failed: make(chan struct{}), stopping: make(chan struct{}),
 		byUser: make(map[string]map[string]*rules.Rule), bySymbol: make(map[string][]*rules.Rule),
 		states: make(map[string]*SymbolState), byNewsSymbol: make(map[string][]*rules.Rule), matchers: make(map[string]*symbolMatcher),

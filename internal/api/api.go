@@ -47,7 +47,7 @@ type Server struct {
 	logger   *slog.Logger
 }
 
-func New(rules RuleEngine, store History, backtest Backtest, health http.Handler, logger *slog.Logger) http.Handler {
+func New(rules RuleEngine, store History, backtest Backtest, health, live http.Handler, logger *slog.Logger) http.Handler {
 	s := Server{engine: rules, store: store, backtest: backtest, logger: logger}
 	mux := http.NewServeMux()
 	mux.Handle("GET /healthz", health)
@@ -62,6 +62,13 @@ func New(rules RuleEngine, store History, backtest Backtest, health http.Handler
 	mux.Handle("DELETE /users/{user_id}/rules/{rule_id}", limit(budget, http.HandlerFunc(s.delete)))
 	mux.Handle("GET /users/{user_id}/rules/{rule_id}/backtest", limit(make(chan struct{}, 8), http.HandlerFunc(s.runBacktest)))
 	mux.Handle("GET /users/{user_id}/alerts", limit(budget, http.HandlerFunc(s.alerts)))
+	if live != nil {
+		mux.HandleFunc("GET /users/{user_id}/alerts/live", func(w http.ResponseWriter, r *http.Request) {
+			if _, ok := userID(w, r); ok {
+				live.ServeHTTP(w, r)
+			}
+		})
+	}
 	mux.Handle("POST /eval/ticks", limit(budget, http.HandlerFunc(s.eval)))
 	return mux
 }

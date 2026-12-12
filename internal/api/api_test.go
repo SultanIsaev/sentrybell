@@ -28,7 +28,7 @@ func (testHistory) ListAlerts(context.Context, string, *time.Time) ([]engine.Ale
 }
 
 func TestAlertDetectionTimeIsCompatibleWithPublicEvaluator(t *testing.T) {
-	handler := New(nil, testHistory{}, nil, http.NotFoundHandler(), slog.Default())
+	handler := New(nil, testHistory{}, nil, http.NotFoundHandler(), nil, slog.Default())
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/users/alice/alerts", nil))
 	var body struct {
@@ -77,7 +77,7 @@ func TestBacktestScopesLookupAndValidatesWindow(t *testing.T) {
 			t.Fatalf("unexpected backtest input: %v, %d", rule, days)
 		}
 		return []daily.Alert{{Symbol: "ABC", TriggeredAt: "2026-12-11", Values: map[string]float64{"price": 11}}}, nil
-	}), http.NotFoundHandler(), slog.Default())
+	}), http.NotFoundHandler(), nil, slog.Default())
 
 	for _, tc := range []struct {
 		path string

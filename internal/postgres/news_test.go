@@ -25,7 +25,7 @@ func TestNewsDedupAcrossRulesSymbolsAndStoreReopen(t *testing.T) {
 			store.Close()
 		}
 	}()
-	e, err := engine.New(t.Context(), store)
+	e, err := engine.New(t.Context(), store, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestNewsDedupAcrossRulesSymbolsAndStoreReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err = engine.New(t.Context(), store)
+	e, err = engine.New(t.Context(), store, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

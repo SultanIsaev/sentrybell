@@ -108,6 +108,16 @@ paths:
                     items: {$ref: '#/components/schemas/Alert'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /users/{user_id}/alerts/live:
+    parameters:
+      - $ref: '#/components/parameters/UserID'
+    get:
+      operationId: streamAlerts
+      description: WebSocket. Each text frame contains one durable Alert object. Fetch alert history to recover messages following slow-client drops or reconnects.
+      responses:
+        '101': {description: WebSocket connection established.}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /eval/ticks:
     post:
       operationId: evaluateTicks

@@ -101,15 +101,15 @@ func (s *Store) Load(ctx context.Context) ([]rules.Rule, map[string]*engine.Symb
 	return compiled, states, stateRows.Err()
 }
 
-func (s *Store) Apply(ctx context.Context, change engine.Change) error {
+func (s *Store) Apply(ctx context.Context, change engine.Change) ([]engine.Alert, error) {
 	// All writes use the connection holding the advisory lock. If that
 	// connection dies, this process can no longer write.
 	tx, err := s.owner.Begin(ctx)
 	if err != nil {
 		if s.owner.Conn().IsClosed() {
-			return errors.Join(engine.ErrCommitUnknown, err)
+			return nil, errors.Join(engine.ErrCommitUnknown, err)
 		}
-		return err
+		return nil, err
 	}
 	defer func() {
 		rollbackCtx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -134,7 +134,7 @@ func (s *Store) Apply(ctx context.Context, change engine.Change) error {
 	}
 	if batch.Len() > 0 {
 		if err := tx.SendBatch(ctx, &batch).Close(); err != nil {
-			return fmt.Errorf("write rule and symbol checkpoints: %w", err)
+			return nil, fmt.Errorf("write rule and symbol checkpoints: %w", err)
 		}
 	}
 
@@ -146,30 +146,42 @@ func (s *Store) Apply(ctx context.Context, change engine.Change) error {
 				return []any{a.ID, a.RuleID, a.User, a.Symbol, a.Sequence, a.TriggeredAt.Format(time.RFC3339Nano), a.DetectedAt, a.Values}, nil
 			}))
 		if err != nil {
-			return fmt.Errorf("write alerts: %w", err)
+			return nil, fmt.Errorf("write alerts: %w", err)
 		}
 	}
 
+	alerts := change.Alerts
 	if news := change.News; news != nil {
-		// The alert is its own durable deduplication record. News has no
-		// tick event_seq and therefore cannot collide with tick firings.
-		if _, err := tx.Exec(ctx, `INSERT INTO alerts
+		// The alert is its own durable deduplication record. RETURNING
+		// reports only fresh inserts, so a replay cannot publish a duplicate.
+		rows, err := tx.Query(ctx, `INSERT INTO alerts
 		    (alert_id, rule_id, user_id, symbol, triggered_at, detected_at, values_at_firing, news_item_id)
 		    SELECT rule_id || '/news/' || length($1::text)::text || ':' || $1 || '/' || $2, rule_id, user_id, $1, $3, $4, $5, $2
 		    FROM unnest($6::text[], $7::text[]) AS targets(rule_id, user_id)
-		    ON CONFLICT (rule_id, symbol, news_item_id) WHERE news_item_id IS NOT NULL DO NOTHING`,
-			news.Symbol, news.ItemID, news.TriggeredAt.Format(time.RFC3339Nano), news.DetectedAt, news.Values, news.RuleIDs, news.UserIDs); err != nil {
-			return fmt.Errorf("write news alerts: %w", err)
+		    ON CONFLICT (rule_id, symbol, news_item_id) WHERE news_item_id IS NOT NULL DO NOTHING
+		    RETURNING alert_id, rule_id, user_id`,
+			news.Symbol, news.ItemID, news.TriggeredAt.Format(time.RFC3339Nano), news.DetectedAt, news.Values, news.RuleIDs, news.UserIDs)
+		if err != nil {
+			return nil, fmt.Errorf("write news alerts: %w", err)
 		}
+		inserted, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (engine.Alert, error) {
+			alert := engine.Alert{Symbol: news.Symbol, TriggeredAt: news.TriggeredAt, DetectedAt: news.DetectedAt, Values: news.Values}
+			err := row.Scan(&alert.ID, &alert.RuleID, &alert.User)
+			return alert, err
+		})
+		if err != nil {
+			return nil, fmt.Errorf("read new news alerts: %w", err)
+		}
+		alerts = append(alerts, inserted...)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		if errors.Is(err, pgx.ErrTxCommitRollback) {
-			return err
+			return nil, err
 		}
-		return errors.Join(engine.ErrCommitUnknown, err)
+		return nil, errors.Join(engine.ErrCommitUnknown, err)
 	}
-	return nil
+	return alerts, nil
 }
 
 func (s *Store) ListAlerts(ctx context.Context, user string, since *time.Time) ([]engine.Alert, error) {

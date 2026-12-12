@@ -32,9 +32,9 @@ func (m *memoryStore) Load(context.Context) ([]rules.Rule, map[string]*SymbolSta
 	return definitions, states, nil
 }
 
-func (m *memoryStore) Apply(_ context.Context, change Change) error {
+func (m *memoryStore) Apply(_ context.Context, change Change) ([]Alert, error) {
 	if m.fail != nil {
-		return m.fail
+		return nil, m.fail
 	}
 	if change.Create != nil {
 		m.rules[change.Create.ID] = *change.Create
@@ -53,13 +53,13 @@ func (m *memoryStore) Apply(_ context.Context, change Change) error {
 	if change.News != nil {
 		m.news = append(m.news, *change.News)
 	}
-	return nil
+	return change.Alerts, nil
 }
 
 func newTestEngine(t *testing.T) (*Engine, *memoryStore) {
 	t.Helper()
 	store := &memoryStore{rules: make(map[string]rules.Rule), states: make(map[string]*SymbolState)}
-	e, err := New(t.Context(), store)
+	e, err := New(t.Context(), store, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestNestedConditionsRestoreAndIsolateSymbols(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	restarted, err := New(t.Context(), repo)
+	restarted, err := New(t.Context(), repo, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
