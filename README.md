@@ -1,6 +1,6 @@
 # SentryBell
 
-SentryBell evaluates user-scoped price rules on Twelve Data's WebSocket, runs historical daily backtests, and accepts deterministic ticks from the public grading API. PostgreSQL stores rules, evaluation checkpoints, and alert history.
+SentryBell evaluates user-scoped price rules on Twelve Data's WebSocket, runs historical daily backtests with fundamental fields, and accepts deterministic ticks from the public grading API. PostgreSQL stores rules, evaluation checkpoints, and alert history.
 
 ## Run
 
@@ -36,19 +36,21 @@ Backtests read an immutable snapshot of the user's rule and evaluate each symbol
 
 Crypto and forex use the provider's UTC daily dates. Equities use exchange-local dates and include a same-day candle when Twelve Data reports the regular session closed and the next open on a later date. A same-day equity candle is omitted if closure cannot be verified. The last N means N observed closed candles, including gaps in exchange calendars.
 
-Daily indicator definitions use `interval: "1day"` and support Twelve Data parameters such as `time_period` and `series_type`. For multi-output indicators, use `field` to select the output when there is no default. The Twelve Data indicator catalog supplies allowed parameters and outputs. Daily definitions with indicators are used by backtests. Price-only rules can also evaluate live ticks.
+Daily indicator definitions use `interval: "1day"` and support Twelve Data parameters such as `time_period` and `series_type`. For multi-output indicators, use `field` to select the output when there is no default. The Twelve Data indicator catalog supplies allowed parameters and outputs. Daily definitions with indicators or fundamental fields are used by backtests. Price-only rules can also evaluate live ticks.
 
-The engine shares one 610-credit REST budget per UTC minute across all backtests. Each upstream call spends one credit under the hackathon contract. A bounded cache and in-flight coalescing share candle, indicator, catalog, and market-state responses across users. A provider `429` blocks new REST calls until the next minute. WebSocket subscriptions consume a separate provider allowance.
+Use a field operand such as `{"field":"earnings.earnings.0.eps_actual"}` or `{"field":"statistics.valuations_metrics.trailing_pe"}`. The first component names the Twelve Data endpoint. The rest select JSON object keys and zero-based array indices. Endpoint-named response wrappers can be written explicitly or omitted when the first key is absent at the top level. Each symbol gets one snapshot of current values for the entire backtest, including its initial lookback bars. Missing and nonnumeric values make the containing comparison false. The instrument type determines whether issuer earnings apply, so funds can use fund statistics while their issuer earnings stay unavailable.
+
+The engine shares one 610-credit REST budget per UTC minute across all backtests. Each upstream call spends one credit under the hackathon contract. A bounded cache and in-flight coalescing share candle, indicator, catalog, market-state, and fundamental responses across users. Fundamental documents are cached for up to one hour and decoded once per endpoint in each symbol's snapshot. A provider `429` blocks new REST calls until the next minute. WebSocket subscriptions consume a separate provider allowance.
 
 Run the official evaluator from the organizers' `evals` directory. First run the implemented sections and save the stream state. Send `SIGKILL` to SentryBell alone, restart it against the same database, and run the restart phase.
 
 ```sh
-python3 run_evals.py --url "$SENTRYBELL_PUBLIC_URL" --only validation,crud,daily,stream --save-state /tmp/sentrybell-eval-state.json
+python3 run_evals.py --url "$SENTRYBELL_PUBLIC_URL" --only validation,crud,daily,fundamentals,stream --save-state /tmp/sentrybell-eval-state.json
 python3 run_evals.py --url "$SENTRYBELL_PUBLIC_URL" --after-restart /tmp/sentrybell-eval-state.json
 ```
 
 ## Verified release
 
-The official evaluator passed on the public HTTPS release with the hackathon Twelve Data key. Level 1 daily backtests passed 13/13, Level 2 live stream passed 9/9, and Level 3 restart passed 3/3 after `kill -9`. Validation passed 8/8 and CRUD 5/5. BTC/USD, ETH/USD, and EUR/USD produced the expected live results. After restart, rules and alert counts survived and a new live rule fired within 30 seconds.
+The official evaluator passed on the public HTTPS release with the hackathon Twelve Data key. The Level 6 fundamentals section passed 3/3. Level 1 daily backtests passed 13/13, Level 2 live stream passed 9/9, and Level 3 restart passed 3/3 after `kill -9`. Validation passed 8/8 and CRUD 5/5. BTC/USD, ETH/USD, and EUR/USD produced the expected live results. After restart, rules and alert counts survived and a new live rule fired within 30 seconds.
 
-Independent checks cover multi-symbol atomic rejection, visibility after acknowledgment, nanosecond event time, inclusive history filtering, dynamic indicator crossings, missing indicator observations, and rearming after restart. The latest stream regression measured 52.108 s median and 54.043 s maximum from source timestamp to detection, so it does not verify Level 5 latency.
+Independent checks cover multi-symbol atomic rejection, visibility after acknowledgment, nanosecond event time, inclusive history filtering, dynamic indicator crossings, missing indicator observations, zero-based fundamental indices, the live statistics endpoint, missing ETF earnings, and rearming after restart. The latest stream regression measured 12.122 s median and 13.018 s maximum from source timestamp to detection, so it does not verify Level 5 latency.
