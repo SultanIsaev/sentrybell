@@ -97,7 +97,7 @@ the same rules API.
 | Technique                         | Implementation                                                                                                                                                                                                                                                                                       |
 |-----------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Parallel matching by symbol       | FNV-1a maps symbols to 16 shards. One goroutine owns each shard, and the hot path visits only rules for the tick's symbol. Each shard has a 256-entry inbox and processes up to 32 queued observations together.                                                                                     |
-| Indexed threshold crossings       | Separate ascending and descending AVL trees visit only crossed price thresholds in `O(log N + K)`, where `K` is the number of crossed rules. An unchanged price skips those trees. Compound conditions use the compiled evaluator.                                                                   |
+| Indexed price comparisons         | AVL trees visit only affected thresholds in `O(log N + K)`, where `K` is the number of thresholds in the price range. The index covers standalone crossings, `gt`, `gte`, `lt`, and `lte`. First observations run once per rule and symbol. Unchanged prices skip range lookups. Compound rules use the compiled evaluator. |
 | Numeric and allocation fast paths | The threshold index uses fixed-point `int64` when a price round-trips exactly and uses the original value otherwise. The feed decodes typed frames from a reusable read buffer and releases buffers larger than 64 KiB. Stable alert ID generation takes one allocation.                                   |
 | Incremental stream indicators     | Closed candles update `sma`, `ema`, `rsi`, `macd`, `bbands`, and `roc` at `1min`, `5min`, and `1h`. The engine keeps bounded candle histories and warms market indicators from closed provider candles.                                                                                              |
 | Batched durable writes            | A bounded writer queue coalesces compatible changes from different market shards. PostgreSQL batches checkpoints and bulk-inserts alerts with `COPY`. Eval batches and rule mutations retain their transaction boundaries. The pool caps connections at 12 and reserves one for the writer.          |
@@ -114,6 +114,16 @@ the same rules API.
 - The in-memory threshold matcher took about **65 ns** with zero allocations when 1,024 thresholds were outside the
   crossed range. Stable alert ID generation took about **50 ns** with one allocation. Run `make bench` to measure the
   current build on your machine.
+- For 1,024 standalone `gt` rules on one symbol, the median matching time fell from **50.99 µs to 136 ns per tick** on
+  the isolated no-firing benchmark. Both variants allocated zero bytes during the measured loop. On the 8-vCPU VM, two
+  runs with **512 users, 4,096 rules, and 49,152 ticks** improved p99 from **4.55–4.56 ms to 3.38–3.84 ms**. Each run
+  delivered all **24,576** expected durable alerts without queue rejections or delivery drops.
+- A sustained run at **11,456 ticks/s** processed **393,216 ticks** and verified **196,608** saved alerts. The 32
+  WebSocket probes received all **12,288** expected notifications, with **6.64 ms p99** and **47.38 ms maximum**
+  from source timestamp to delivery. Peak application RSS was **48.8 MiB**, with zero market rejections or delivery drops.
+- In the GoLand profile of the baseline load driver, `matchTick` accounted for **0.9%** of CPU samples, and
+  `Store.Apply` accounted for **12.5%**, largely in pgx batch and transaction calls. On the sustained VM run, the
+  shard queue averaged **526 µs per tick**, matching **6.25 µs per batch**, and PostgreSQL **441 µs per transaction**.
 - Four refresh workers served **2,048 instruments for 256 users** in a deterministic test. The cold sweep fetched 10,242
   responses, including two fundamental endpoints per instrument. With the clock fixed, the warm sweep issued zero
   upstream requests. A separate public HTTPS test matched the latest closed BTC/USD candle across 32 concurrent
@@ -122,6 +132,28 @@ the same rules API.
 The load results use generated ticks and measure source-to-durable WebSocket delivery on the isolated stack. The public
 evaluator measures from the provider's source timestamp. Its Level 9 release regression measured 13.857 s median and
 14.083 s maximum, so the end-to-end live latency requirement for Level 5 remains unverified.
+
+### Reproduce the stream load test
+
+Start SentryBell against an empty, disposable PostgreSQL database on loopback.
+
+```sh
+export SENTRYBELL_DATABASE_URL='postgres://sentrybell:local-password@127.0.0.1:5432/sentrybell_load?sslmode=disable'
+SENTRYBELL_HTTP_ADDR=127.0.0.1:58439 TWELVE_DATA_API_KEY= \
+  TWELVE_DATA_WS_URL=ws://127.0.0.1:58440 go run ./cmd/sentrybell
+```
+
+In another terminal, run the load driver. It starts the synthetic provider, installs eight rules per user, reads
+WebSocket samples, and checks committed history for every user. Use a fresh database for each run.
+
+```sh
+go run ./scripts/streamload -users 512 -rounds 96 -ticks-per-ms 12
+```
+
+`/healthz` exposes separate latency histograms for source time to WebSocket receipt, shard queue, matching per batch,
+writer queue, PostgreSQL transaction, receipt to durable acknowledgment, and receipt to downstream WebSocket write.
+Buckets are non-cumulative, their upper bounds are in nanoseconds, and the final bucket contains values above the
+last bound. Provider timestamps ahead of the local receive clock have a separate count.
 
 ## API and workspace
 
