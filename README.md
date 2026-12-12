@@ -23,6 +23,14 @@ Set `TWELVE_DATA_API_KEY` in the process environment to connect to Twelve Data. 
 
 For a release, run the binary as an unprivileged systemd service with `Restart=on-failure`, a private environment file, and a TLS reverse proxy to the loopback listener. The [systemd unit](deploy/sentrybell.service) uses `/opt/sentrybell/current/sentrybell` and reads `/etc/sentrybell/sentrybell.env`. The [environment template](deploy/sentrybell.env.example) assumes local PostgreSQL with peer authentication for the `sentrybell` OS and database roles. Store the filled environment file outside Git with root-only permissions. The grading routes `/users/...` and `/eval/ticks` accept requests without credentials. User IDs scope records and confer no authentication. Use a grader-specific instance for public judging.
 
+On the existing VM, publish a specific commit with [the deployment script](deploy/publish.sh). Use an SSH account authorized to run the installed `/usr/local/bin/sentrybell-release` helper and verify the host key before the first deployment.
+
+```sh
+bash deploy/publish.sh user@server https://sentrybell.com HEAD
+```
+
+The script builds the selected commit for Linux amd64, uploads it over SSH with its SHA-256, and checks public readiness. Set `SENTRYBELL_DEPLOY_PORT` for a different SSH port or `SENTRYBELL_DEPLOY_GOARCH` for a different VM architecture. The installed helper serializes deployments, switches the release symlink, restarts SentryBell, and rolls back if local readiness fails.
+
 ## Evaluation and recovery
 
 Every rule and symbol starts with independent observations. A rule fires on a transition to true and rearms when the condition becomes false. A crossing needs a previous observation for that rule.
