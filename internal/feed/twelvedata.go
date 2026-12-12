@@ -24,7 +24,7 @@ const DefaultURL = "wss://ws.twelvedata.com/v1/quotes/price"
 
 type Consumer interface {
 	Subscriptions() []string
-	ApplyMarket(context.Context, engine.Tick) error
+	EnqueueMarket(context.Context, engine.Tick) error
 }
 
 type Feed struct {
@@ -219,7 +219,7 @@ func (f *Feed) applyPrice(ctx context.Context, consumer Consumer, frame message,
 		}
 		tick := engine.Tick{Symbol: symbol, Price: *frame.Price, Time: at}
 		for {
-			err := consumer.ApplyMarket(ctx, tick)
+			err := consumer.EnqueueMarket(ctx, tick)
 			switch {
 			case err == nil:
 				f.ticks.Add(1)

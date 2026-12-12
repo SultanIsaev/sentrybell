@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -70,6 +71,7 @@ type Change struct {
 	States map[string]*SymbolState // nil removes a symbol's checkpoint.
 	Alerts []Alert
 	News   *NewsWrite
+	market bool
 }
 
 type Store interface {
@@ -78,12 +80,15 @@ type Store interface {
 }
 
 type Stats struct {
-	Accepted uint64 `json:"accepted_ticks"`
-	Stale    uint64 `json:"stale_market_ticks"`
-	Busy     uint64 `json:"queue_rejections"`
-	Failures uint64 `json:"persistence_failures"`
-	QueueNS  uint64 `json:"queue_wait_ns_total"`
-	EvalNS   uint64 `json:"evaluation_ns_total"`
+	Accepted     uint64 `json:"accepted_ticks"`
+	Stale        uint64 `json:"stale_market_ticks"`
+	Busy         uint64 `json:"queue_rejections"`
+	Failures     uint64 `json:"persistence_failures"`
+	QueueNS      uint64 `json:"queue_wait_ns_total"`
+	EvalNS       uint64 `json:"evaluation_ns_total"`
+	CommitNS     uint64 `json:"persistence_ns_total"`
+	Commits      uint64 `json:"persistence_operations"`
+	MarketFailed uint64 `json:"market_ticks_failed"`
 }
 
 type Engine struct {
@@ -92,6 +97,17 @@ type Engine struct {
 	waiters       chan struct{}
 	gate          chan struct{}
 	failed        chan struct{}
+	failOnce      sync.Once
+	failure       error
+	stopping      chan struct{}
+	closeOnce     sync.Once
+	admission     sync.RWMutex
+	marketShards  [marketShardCount]marketShard
+	marketWorkers sync.WaitGroup
+	writes        chan writeRequest
+	writerDone    chan struct{}
+	writerCtx     context.Context
+	stopWriter    context.CancelFunc
 	byUser        map[string]map[string]*rules.Rule
 	bySymbol      map[string][]*rules.Rule
 	byNewsSymbol  map[string][]*rules.Rule
@@ -107,6 +123,9 @@ type Engine struct {
 	failures      atomic.Uint64
 	queueNS       atomic.Uint64
 	evalNS        atomic.Uint64
+	commitNS      atomic.Uint64
+	commits       atomic.Uint64
+	marketFailed  atomic.Uint64
 }
 
 func New(ctx context.Context, store Store) (*Engine, error) {
@@ -114,23 +133,37 @@ func New(ctx context.Context, store Store) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	writerCtx, stopWriter := context.WithCancel(context.Background())
 	e := &Engine{
 		store: store, now: time.Now, waiters: make(chan struct{}, 64),
-		gate: make(chan struct{}, 1), failed: make(chan struct{}),
+		gate: make(chan struct{}, 1), failed: make(chan struct{}), stopping: make(chan struct{}),
 		byUser: make(map[string]map[string]*rules.Rule), bySymbol: make(map[string][]*rules.Rule),
-		states: states, byNewsSymbol: make(map[string][]*rules.Rule), matchers: make(map[string]*symbolMatcher),
+		states: make(map[string]*SymbolState), byNewsSymbol: make(map[string][]*rules.Rule), matchers: make(map[string]*symbolMatcher),
+		writes: make(chan writeRequest, marketShardCount+1), writerDone: make(chan struct{}),
+		writerCtx: writerCtx, stopWriter: stopWriter,
 	}
-	if e.states == nil {
-		e.states = make(map[string]*SymbolState)
+	for i := range e.marketShards {
+		e.marketShards[i] = marketShard{
+			inbox: make(chan marketWork, marketQueueSize), states: make(map[string]*SymbolState), matchers: make(map[string]*symbolMatcher),
+		}
+	}
+	for symbol, state := range states {
+		restored := *state
+		restored.previous = price.FromFloat(state.LastPrice)
+		if strings.HasPrefix(symbol, rules.EvalPrefix) {
+			e.states[symbol] = &restored
+			e.evalSymbols++
+		} else {
+			e.marketShards[marketShardIndex(symbol)].states[symbol] = &restored
+		}
 	}
 	for i := range definitions {
 		e.add(&definitions[i])
 	}
-	for symbol, state := range e.states {
-		state.previous = price.FromFloat(state.LastPrice)
-		if strings.HasPrefix(symbol, rules.EvalPrefix) {
-			e.evalSymbols++
-		}
+	go e.runWriter()
+	for i := range e.marketShards {
+		shard := &e.marketShards[i]
+		e.marketWorkers.Go(func() { e.runMarket(shard) })
 	}
 	e.publishSubscriptions()
 	return e, nil
@@ -138,8 +171,38 @@ func New(ctx context.Context, store Store) (*Engine, error) {
 
 func (e *Engine) Failed() <-chan struct{} { return e.failed }
 
+func (e *Engine) Failure() error {
+	<-e.failed
+	return e.failure
+}
+
+// Close stops admission and drains market shards before shutting down
+// persistence. Callers stop transport producers before closing the engine.
+func (e *Engine) Close() {
+	e.closeOnce.Do(func() {
+		deadline := time.AfterFunc(10*time.Second, e.stopWriter)
+		defer deadline.Stop()
+		defer e.stopWriter()
+		e.admission.Lock()
+		close(e.stopping)
+		e.admission.Unlock()
+		e.gate <- struct{}{}
+		for i := range e.marketShards {
+			close(e.marketShards[i].inbox)
+		}
+		e.marketWorkers.Wait()
+		close(e.writes)
+		<-e.writerDone
+		<-e.gate
+	})
+}
+
 func (e *Engine) Stats() Stats {
-	return Stats{e.accepted.Load(), e.stale.Load(), e.busy.Load(), e.failures.Load(), e.queueNS.Load(), e.evalNS.Load()}
+	return Stats{
+		Accepted: e.accepted.Load(), Stale: e.stale.Load(), Busy: e.busy.Load(), Failures: e.failures.Load(),
+		QueueNS: e.queueNS.Load(), EvalNS: e.evalNS.Load(), CommitNS: e.commitNS.Load(),
+		Commits: e.commits.Load(), MarketFailed: e.marketFailed.Load(),
+	}
 }
 
 func (e *Engine) Subscriptions() []string {
@@ -177,10 +240,16 @@ func (e *Engine) acquire(ctx context.Context) (func(), error) {
 	case <-ctx.Done():
 		<-e.waiters
 		return nil, ctx.Err()
+	case <-e.stopping:
+		<-e.waiters
+		return nil, ErrUnavailable
 	}
 	unlock := func() { <-e.gate }
 	select {
 	case <-e.failed:
+		unlock()
+		return nil, ErrUnavailable
+	case <-e.stopping:
 		unlock()
 		return nil, ErrUnavailable
 	default:
@@ -193,20 +262,12 @@ func (e *Engine) acquire(ctx context.Context) (func(), error) {
 	return unlock, nil
 }
 
-func (e *Engine) commit(ctx context.Context, change Change) error {
-	// Once work starts, a disconnected HTTP client cannot interrupt COMMIT.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	err := e.store.Apply(ctx, change)
-	if err != nil {
-		e.failures.Add(1)
-	}
-	if errors.Is(err, ErrCommitUnknown) {
-		// In-memory state may now differ from PostgreSQL. Exit and restore
-		// from storage before accepting another write.
-		close(e.failed)
-	}
-	return err
+func (e *Engine) commit(change Change) error {
+	// Active commands retain ownership until persistence has a definite
+	// result, even if an HTTP client disconnects after admission.
+	req := writeRequest{change: change, reply: make(chan error, 1)}
+	e.writes <- req
+	return <-req.reply
 }
 
 func (e *Engine) add(rule *rules.Rule) {
@@ -228,10 +289,11 @@ func (e *Engine) add(rule *rules.Rule) {
 			e.marketSymbols++
 		}
 		e.bySymbol[symbol] = append(e.bySymbol[symbol], rule)
-		matcher := e.matchers[symbol]
+		matchers := e.matchersForSymbol(symbol)
+		matcher := matchers[symbol]
 		if matcher == nil {
 			matcher = &symbolMatcher{}
-			e.matchers[symbol] = matcher
+			matchers[symbol] = matcher
 		}
 		matcher.add(symbol, rule)
 	}
@@ -258,19 +320,26 @@ func (e *Engine) Create(ctx context.Context, user string, rule rules.Rule) (stri
 	if marketSymbols > maxFeedSymbols || newsSymbols > maxNewsSymbols {
 		return "", ErrCapacity
 	}
+	if rule.IsStream() {
+		resume, err := e.pauseMarket(ctx, rule.Symbols)
+		if err != nil {
+			return "", err
+		}
+		defer resume()
+	}
 	rule.ID, rule.User = rand.Text(), user
 	rule.CreatedAt = e.now().UTC().Truncate(time.Microsecond)
 	if _, _, crossing := rule.Compiled.PriceCrossing(); crossing && rule.IsStream() {
 		rule.CrossingStart = make(map[string]int64, len(rule.Symbols))
 		for _, symbol := range rule.Symbols {
 			var sequence int64
-			if state := e.states[symbol]; state != nil {
+			if state := e.stateForSymbol(symbol); state != nil {
 				sequence = state.Sequence
 			}
 			rule.CrossingStart[symbol] = sequence + 1
 		}
 	}
-	if err := e.commit(ctx, Change{Create: &rule}); err != nil {
+	if err := e.commit(Change{Create: &rule}); err != nil {
 		return "", err
 	}
 	changed := marketSymbols != e.marketSymbols
@@ -322,8 +391,13 @@ func (e *Engine) Delete(ctx context.Context, user, id string) error {
 	}
 	changed := make(map[string]*SymbolState)
 	if rule.IsStream() {
+		resume, err := e.pauseMarket(ctx, rule.Symbols)
+		if err != nil {
+			return err
+		}
+		defer resume()
 		for _, symbol := range rule.Symbols {
-			state := e.states[symbol]
+			state := e.stateForSymbol(symbol)
 			if state == nil {
 				continue
 			}
@@ -339,7 +413,7 @@ func (e *Engine) Delete(ctx context.Context, user, id string) error {
 			}
 		}
 	}
-	if err := e.commit(ctx, Change{Delete: rule, States: changed}); err != nil {
+	if err := e.commit(Change{Delete: rule, States: changed}); err != nil {
 		return err
 	}
 	delete(e.byUser[user], id)
@@ -360,10 +434,11 @@ func (e *Engine) Delete(ctx context.Context, user, id string) error {
 	previousMarketSymbols := e.marketSymbols
 	if rule.IsStream() {
 		for _, symbol := range rule.Symbols {
-			matcher := e.matchers[symbol]
+			matchers := e.matchersForSymbol(symbol)
+			matcher := matchers[symbol]
 			matcher.remove(symbol, rule)
 			if matcher.empty() {
-				delete(e.matchers, symbol)
+				delete(matchers, symbol)
 			}
 			remaining := slices.DeleteFunc(e.bySymbol[symbol], func(candidate *rules.Rule) bool { return candidate.ID == id })
 			if len(remaining) > 0 {
@@ -384,24 +459,13 @@ func (e *Engine) Delete(ctx context.Context, user, id string) error {
 }
 
 func (e *Engine) ApplyEval(ctx context.Context, ticks []Tick) error {
-	return e.apply(ctx, ticks, true)
-}
-
-func (e *Engine) ApplyMarket(ctx context.Context, tick Tick) error {
-	return e.apply(ctx, []Tick{tick}, false)
-}
-
-func (e *Engine) apply(ctx context.Context, ticks []Tick, eval bool) error {
 	unlock, err := e.acquire(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	if !eval && len(e.bySymbol[ticks[0].Symbol]) == 0 {
-		return nil
-	}
 	start := time.Now()
-	if err := e.validateOrder(ticks, eval); err != nil {
+	if err := e.validateOrder(ticks); err != nil {
 		return err
 	}
 	change := Change{States: make(map[string]*SymbolState)}
@@ -417,7 +481,7 @@ func (e *Engine) apply(ctx context.Context, ticks []Tick, eval bool) error {
 		}
 	}
 	e.evalNS.Add(uint64(time.Since(start)))
-	if err := e.commit(ctx, change); err != nil {
+	if err := e.commit(change); err != nil {
 		return err
 	}
 	e.applyStates(change.States)
@@ -425,23 +489,22 @@ func (e *Engine) apply(ctx context.Context, ticks []Tick, eval bool) error {
 	return nil
 }
 
-func (e *Engine) validateOrder(ticks []Tick, eval bool) error {
+func (e *Engine) validateOrder(ticks []Tick) error {
 	lastTick := make(map[string]time.Time)
 	newEvalSymbols := 0
 	for i, tick := range ticks {
+		if !strings.HasPrefix(tick.Symbol, rules.EvalPrefix) {
+			return InputError("eval batches must use EVAL: symbols")
+		}
 		last, seen := lastTick[tick.Symbol]
 		if !seen {
 			if state := e.states[tick.Symbol]; state != nil {
 				last = state.LastTick
-			} else if eval {
+			} else {
 				newEvalSymbols++
 			}
 		}
 		if !last.IsZero() && tick.Time.Before(last) {
-			if !eval {
-				e.stale.Add(1)
-				return ErrStaleMarket
-			}
 			return InputError(fmt.Sprintf("ticks[%d]: %s timestamp %s is before the previous tick %s",
 				i, tick.Symbol, tick.Time.Format(time.RFC3339Nano), last.Format(time.RFC3339Nano)))
 		}
@@ -455,11 +518,16 @@ func (e *Engine) validateOrder(ticks []Tick, eval bool) error {
 
 func (e *Engine) applyStates(changed map[string]*SymbolState) {
 	for symbol, state := range changed {
-		if state == nil {
-			delete(e.states, symbol)
+		if !strings.HasPrefix(symbol, rules.EvalPrefix) {
+			states := e.marketShards[marketShardIndex(symbol)].states
+			if state == nil {
+				delete(states, symbol)
+			} else {
+				states[symbol] = state
+			}
 			continue
 		}
-		if e.states[symbol] == nil && strings.HasPrefix(symbol, rules.EvalPrefix) {
+		if e.states[symbol] == nil {
 			e.evalSymbols++
 		}
 		e.states[symbol] = state

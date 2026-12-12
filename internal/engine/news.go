@@ -93,5 +93,5 @@ func (e *Engine) ApplyNews(ctx context.Context, symbol string, item NewsItem) er
 	if err != nil {
 		return err
 	}
-	return e.commit(ctx, Change{News: &write})
+	return e.commit(Change{News: &write})
 }

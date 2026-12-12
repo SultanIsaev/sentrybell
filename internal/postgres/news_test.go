@@ -29,6 +29,7 @@ func TestNewsDedupAcrossRulesSymbolsAndStoreReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(e.Close)
 	user := "news-test-" + rand.Text()
 	other := user + "-other"
 	symbol := "NEWS-" + rand.Text()
@@ -55,6 +56,7 @@ func TestNewsDedupAcrossRulesSymbolsAndStoreReopen(t *testing.T) {
 		}
 	}
 
+	e.Close()
 	store.Close()
 	store, err = Open(t.Context(), dsn)
 	if err != nil {
@@ -64,6 +66,8 @@ func TestNewsDedupAcrossRulesSymbolsAndStoreReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(e.Close)
+	defer e.Close()
 	if err := e.ApplyNews(t.Context(), symbol, item); err != nil {
 		t.Fatal(err)
 	}

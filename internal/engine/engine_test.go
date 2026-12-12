@@ -63,6 +63,7 @@ func newTestEngine(t *testing.T) (*Engine, *memoryStore) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(e.Close)
 	return e, store
 }
 
@@ -131,6 +132,7 @@ func TestNestedConditionsRestoreAndIsolateSymbols(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(restarted.Close)
 	if err := restarted.ApplyEval(t.Context(), []Tick{
 		observe("EVAL:X", 22, 200), // Still true after restart.
 		observe("EVAL:X", 10, 300),

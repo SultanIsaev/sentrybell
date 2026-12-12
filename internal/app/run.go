@@ -56,6 +56,7 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 		return err
 	}
 
+	defer e.Close()
 	market := &feed.Feed{URL: wsURL, APIKey: key, Logger: logger}
 	var ready atomic.Bool
 	ready.Store(true)
@@ -99,7 +100,7 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 	select {
 	case <-ctx.Done():
 	case <-e.Failed():
-		err = engine.ErrCommitUnknown
+		err = e.Failure()
 	case err = <-serverDone:
 	}
 	ready.Store(false)

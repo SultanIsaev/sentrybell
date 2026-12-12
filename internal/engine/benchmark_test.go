@@ -17,6 +17,7 @@ func BenchmarkNoFiringMarketTick(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
+			b.Cleanup(e.Close)
 			for index := range size {
 				rule, err := rules.Compile(rules.Definition{
 					Name:    "threshold",

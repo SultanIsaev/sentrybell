@@ -69,6 +69,7 @@ func TestIndexedCrossingRequiresItsOwnBaselineAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(restarted.Close)
 	if err := restarted.ApplyEval(t.Context(), []Tick{observe("EVAL:X", 11, 200)}); err != nil || len(repo.alerts) != 0 {
 		t.Fatalf("crossed without an observation of its own: %+v, %v", repo.alerts, err)
 	}
