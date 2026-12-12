@@ -1,120 +1,182 @@
 # SentryBell
 
-SentryBell evaluates user-scoped price rules on Twelve Data's WebSocket, runs historical daily backtests with fundamental fields, watches company press releases, and accepts deterministic ticks from the public grading API. PostgreSQL stores rules, evaluation checkpoints, and alert history.
+SentryBell is a Go market-alert engine for the Twelve Data backend hackathon. Traders can create rules, run historical
+backtests, and follow alerts in the [trader workspace](https://sentrybell.com/ui/). The engine consumes Twelve Data
+prices and company news. PostgreSQL stores rules, checkpoints, and committed alerts.
 
-## Run
+## Run locally
 
-Build with Go 1.27 and point the process at a dedicated PostgreSQL database. The database role needs permission to create tables and indexes on first startup.
+Install Docker with the Compose v2 plugin, then run this from the repository root.
 
 ```sh
-go build -o /tmp/sentrybell ./cmd/sentrybell
-export SENTRYBELL_DATABASE_URL='postgres://sentrybell@127.0.0.1/sentrybell?sslmode=disable'
-/tmp/sentrybell
+docker compose up --build --wait
 ```
 
-Set `TWELVE_DATA_API_KEY` in the process environment to connect to Twelve Data. `TWELVE_DATA_WS_URL` can point at a WebSocket test provider. When neither variable is set, the service accepts eval ticks and reports `feed_enabled: false`. The HTTP default is `127.0.0.1:8080`, overridable through `SENTRYBELL_HTTP_ADDR`.
+Open [the workspace](http://127.0.0.1:8080/ui/), [health](http://127.0.0.1:8080/healthz), or
+the [OpenAPI schema](http://127.0.0.1:8080/openapi.yaml). Compose waits for PostgreSQL and SentryBell to report health.
+The application port is bound to loopback, and the database is reachable on the Compose network. A named volume keeps
+rules and alerts across app and container restarts.
 
-- `GET /healthz` reports readiness, feed activity, daily refresh progress, the REST credit budget, and aggregate queue, timing, and persistence counters.
-- `GET /openapi.yaml` describes the graded API and recursive rule schema.
-- `GET /ui/` opens the trader workspace and uses the same API as the evaluator.
-- `POST /users/{user_id}/rules` accepts a rule definition.
-- `GET /users/{user_id}/alerts?since=...` returns committed history ordered by `detected_at`. Include a narrower `since` when more than 10,000 rows match.
-- `GET /users/{user_id}/alerts/live` upgrades to WebSocket. Each text frame contains one committed alert for that user.
-- `GET /users/{user_id}/rules/{rule_id}/backtest?days=30` returns the firings over the last N closed trading candles per symbol. Dates use `YYYY-MM-DD`.
+The default stack supports the UI, rule CRUD, and deterministic `/eval/ticks` without an API key. To enable the live
+stream, daily backtests, warm-up, fundamentals, and news, copy [.env.example](.env.example) to `.env`, set
+`TWELVE_DATA_API_KEY`, and run the same Compose command again. Set `SENTRYBELL_LOCAL_PORT` in `.env` when port 8080 is
+occupied. `POSTGRES_PASSWORD` is applied on the first initialization of the local database volume. Keep `.env` out of
+Git.
 
-For a release, run the binary as an unprivileged systemd service with `Restart=on-failure`, a private environment file, and a TLS reverse proxy to the loopback listener. The [systemd unit](deploy/sentrybell.service) uses `/opt/sentrybell/current/sentrybell` and reads `/etc/sentrybell/sentrybell.env`. The [environment template](deploy/sentrybell.env.example) assumes local PostgreSQL with peer authentication for the `sentrybell` OS and database roles. Store the filled environment file outside Git with root-only permissions. The grading routes `/users/...` and `/eval/ticks` accept requests without credentials. User IDs scope records and confer no authentication. Use a grader-specific instance for public judging.
+| Task                                                     | Command      |
+|----------------------------------------------------------|--------------|
+| Start and wait for health                                | `make up`    |
+| Verify the UI, API, and a durable crossing without a key | `make smoke` |
+| Follow logs                                              | `make logs`  |
+| Stop the stack and retain its data                       | `make down`  |
 
-On the existing VM, publish a specific commit with [the deployment script](deploy/publish.sh). Use an SSH account authorized to run the installed `/usr/local/bin/sentrybell-release` helper and verify the host key before the first deployment.
+`make smoke` uses Python 3 and sends prices `99`, `101`, and `102` to a temporary `EVAL:` symbol. It checks that
+crossing above `100` produces exactly one saved alert. To watch a rule yourself, open the workspace, create a price rule
+on an `EVAL:` symbol, and send prices to `/eval/ticks` using the request schema in [OpenAPI](internal/api/openapi.yaml).
+
+### Run the Go process directly
+
+Install Go 1.27 or newer and start PostgreSQL. Pass a DSN for a database whose application role can create the schema.
+
+```sh
+export SENTRYBELL_DATABASE_URL='postgres://sentrybell:local-password@127.0.0.1:5432/sentrybell?sslmode=disable'
+make run
+```
+
+Use your local database credentials in the DSN. `SENTRYBELL_HTTP_ADDR` defaults to `127.0.0.1:8080`.
+`TWELVE_DATA_API_KEY` is optional, and `TWELVE_DATA_WS_URL` can point at a compatible test feed. `make build` writes
+`dist/sentrybell`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Feed["Twelve Data WebSocket"] --> Shards["Symbol owners"]
+    API["Rules and eval API"] --> Catalog["Catalog and eval owner"]
+    Catalog --> Shards
+    Shards --> Writer["Single durable writer"]
+    Catalog --> Writer
+    Writer --> DB[("PostgreSQL")]
+    Writer --> Delivery["Live alert dispatch"]
+    Delivery --> UI["Trader workspace"]
+    UI --> API
+    API --> Daily["Daily backtests"]
+    Daily <--> DB
+    Daily --> REST["Shared Twelve Data REST client"]
+```
+
+**Rules and transitions.** Conditions are compiled into trees of `all`, `any`, and comparisons. A rule keeps independent
+state per symbol, fires on a false-to-true transition, and rearms when the condition becomes false. A crossing compares
+the previous and current values of both operands. Missing operands make their comparison false. The browser workspace
+uses the same user-scoped API as the evaluator.
+
+**Ordering and durability.** The symbol owner serializes market ticks and rule mutations. Equal timestamps preserve
+arrival order. The eval owner validates a whole batch against committed and earlier in-batch ticks before applying it.
+`EVAL:` symbols use the same matcher and indicator code with a source-driven clock. They stay out of upstream
+subscriptions and warm-up.
+
+The writer holds a PostgreSQL advisory lock. Each transaction commits alerts and the checkpoints needed to resume
+evaluation, including prior observations, condition results, and candle state. Eval acknowledgment follows commit. A
+stream alert has a deterministic ID based on its rule, symbol, and event sequence. PostgreSQL enforces that tuple's
+uniqueness. News uses a unique `(rule_id, symbol, news_item_id)` tuple. An uncertain commit stops admission and forces
+recovery from the database.
+
+**Live delivery.** A separate dispatcher publishes committed alerts to user-scoped WebSockets. The dispatcher and client
+inboxes are bounded. Full queues increment drop counters, and clients recover from saved history with an inclusive
+`detected_at` cursor. The Twelve Data connection sends heartbeats, reconnects with jitter, and restores subscriptions.
+Crossings after a gap compare the observations actually received.
+
+**Daily data.** Backtests evaluate closed candles in chronological order and join daily indicators by date. Crypto and
+forex daily dates are UTC. Equity dates follow the exchange, with a same-day candle included after regular-session
+closure is confirmed. Fundamentals use one current snapshot per endpoint and instrument across the backtest window.
+Field operands support numeric array indices, such as `earnings.earnings.0.surprise_prc`. Company news and earnings use
+the same rules API.
+
+## Performance design
+
+| Technique                         | Implementation                                                                                                                                                                                                                                                                                       |
+|-----------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Parallel matching by symbol       | FNV-1a maps symbols to 16 shards. One goroutine owns each shard, and the hot path visits only rules for the tick's symbol. Each shard has a 256-entry inbox and processes up to 32 queued observations together.                                                                                     |
+| Indexed threshold crossings       | Separate ascending and descending AVL trees visit only crossed price thresholds in `O(log N + K)`, where `K` is the number of crossed rules. An unchanged price skips those trees. Compound conditions use the compiled evaluator.                                                                   |
+| Numeric and allocation fast paths | The threshold index uses fixed-point `int64` when a price round-trips exactly and uses the original value otherwise. The feed decodes typed frames from a reusable read buffer and releases buffers larger than 64 KiB. Stable alert ID generation takes one allocation.                                   |
+| Incremental stream indicators     | Closed candles update `sma`, `ema`, `rsi`, `macd`, `bbands`, and `roc` at `1min`, `5min`, and `1h`. The engine keeps bounded candle histories and warms market indicators from closed provider candles.                                                                                              |
+| Batched durable writes            | A bounded writer queue coalesces compatible changes from different market shards. PostgreSQL batches checkpoints and bulk-inserts alerts with `COPY`. Eval batches and rule mutations retain their transaction boundaries. The pool caps connections at 12 and reserves one for the writer.          |
+| Bounded fan-out and admission     | The dispatcher can hold one maximum-size commit of 16,384 alerts. Each WebSocket client has 32 slots. Backtests admit up to 256 requests with at most 24 running. REST and engine queues report saturation in `/healthz`.                                                                            |
+| Shared provider work              | Backtests and four refresh workers share PostgreSQL snapshots and in-flight requests. Requests coalesce by query, fundamentals by symbol and endpoint, and history uses fixed request sizes to improve cache reuse. Fundamentals expire after 18 hours and the cache prunes to 65,536 retained rows. |
+| REST credit budget                | One budget covers warm-up, backtests, refresh, and news. Under the hackathon contract each call costs one credit. The process permits 610 credits per UTC minute, including at most 500 for background work. On `429`, new provider calls wait until the next minute.                                |
+
+### Measured results
+
+- An isolated PostgreSQL and WebSocket load test on the 8-vCPU VM used 256 users, 2,048 rules, and 24,576 ticks per run.
+  At roughly 11,500 ticks/s, the 16-shard configuration delivered committed alerts in **2.89–3.02 ms p99**, compared
+  with **3.49–4.01 ms p99** for eight shards. These runs delivered all 12,288 expected alerts with zero market queue
+  rejections or delivery drops.
+- The in-memory threshold matcher took about **65 ns** with zero allocations when 1,024 thresholds were outside the
+  crossed range. Stable alert ID generation took about **50 ns** with one allocation. Run `make bench` to measure the
+  current build on your machine.
+- Four refresh workers served **2,048 instruments for 256 users** in a deterministic test. The cold sweep fetched 10,242
+  responses, including two fundamental endpoints per instrument. With the clock fixed, the warm sweep issued zero
+  upstream requests. A separate public HTTPS test matched the latest closed BTC/USD candle across 32 concurrent
+  backtests against live Twelve Data.
+
+The load results use generated ticks and measure source-to-durable WebSocket delivery on the isolated stack. The public
+evaluator measures from the provider's source timestamp. Its Level 9 release regression measured 13.857 s median and
+14.083 s maximum, so the end-to-end live latency requirement for Level 5 remains unverified.
+
+## API and workspace
+
+| Method         | Path                                                | Purpose                                                              |
+|----------------|-----------------------------------------------------|----------------------------------------------------------------------|
+| `POST` / `GET` | `/users/{user_id}/rules`                            | Create or list rules.                                                |
+| `DELETE`       | `/users/{user_id}/rules/{rule_id}`                  | Delete a rule.                                                       |
+| `GET`          | `/users/{user_id}/rules/{rule_id}/backtest?days=30` | Backtest over the requested number of closed trading candles.        |
+| `GET`          | `/users/{user_id}/alerts?since=...`                 | Read history in ascending detection order.                           |
+| `GET`          | `/users/{user_id}/alerts/live`                      | Open a WebSocket for committed alerts.                               |
+| `POST`         | `/eval/ticks`                                       | Apply an ordered tick batch and wait for its durable result.         |
+| `GET`          | `/healthz`                                          | Read health, feed, queue, persistence, and provider budget counters. |
+
+Alerts record `triggered_at` from the source event and `detected_at` separately. The workspace shows the newest source
+events first. It supports visual rule creation, custom JSON conditions, filtering, backtests, and switching between five
+recently used workspaces. The public judging deployment uses the workspace ID as the API scope. Anyone with the ID can
+access that workspace.
+
+## Verify and release
+
+```sh
+make check
+make lint
+make bench
+```
+
+`make check` runs build, vet, and race tests. To include PostgreSQL integration tests, set
+`SENTRYBELL_TEST_DATABASE_URL` to a separate disposable database. Use a golangci-lint build that supports the Go 1.27
+toolchain.
+
+From the organizers' `evals` directory, use the public URL or a key-enabled local instance. Save state before a hard
+restart of the app process, then run the restart phase against the same PostgreSQL database.
+
+```sh
+python3 run_evals.py --url "$SENTRYBELL_URL" --only validation,crud,daily,fundamentals,stream --save-state /tmp/sentrybell-eval-state.json
+python3 run_evals.py --url "$SENTRYBELL_URL" --after-restart /tmp/sentrybell-eval-state.json
+```
+
+| Level                 | Verification                                                                                                                                                                                                  |
+|-----------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 1 · Daily backtests   | Official evaluator 13/13.                                                                                                                                                                                     |
+| 2 · Live stream       | Official evaluator 9/9 on crypto and forex.                                                                                                                                                                   |
+| 3 · Restart recovery  | Official evaluator 3/3 after `SIGKILL`.                                                                                                                                                                       |
+| 4 · Stream indicators | 180 values compared with Twelve Data across all three intervals. Public replay covered 9,219 ticks, with maximum relative error of 0.00000014%. Live warm-up and indicator recovery were verified separately. |
+| 5 · Stream at scale   | Throughput and delivery latency measured under generated load. The public live check remains above the one-second target.                                                                                                          |
+| 6 · Fundamentals      | Official evaluator 3/3, plus independent field path and missing-value tests.                                                                                                                                  |
+| 7 · Provider scale    | Deterministic 2,048-instrument refresh and global `429` tests, plus live candle parity with 32 concurrent users.                                                                                              |
+| 8 · News and earnings | Live NVDA publications tested for rule and workspace isolation, poll deduplication, and recovery after `SIGKILL`.                                                                                             |
+| 9 · Trader UI         | Public Chrome verified rule creation, WebSocket alert delivery, mobile views, history order, workspace switching, and a 365-day BTC/USD backtest.                                                             |
+
+The deployed process runs as an unprivileged user under [systemd](deploy/sentrybell.service), with PostgreSQL and a TLS
+reverse proxy. Runtime credentials live in `/etc/sentrybell/sentrybell.env` on the host. On a provisioned
+VM, [the publish script](deploy/publish.sh) builds a selected commit and invokes the SSH release helper. The helper
+verifies the binary checksum, switches releases atomically, and rolls back if local readiness fails.
 
 ```sh
 bash deploy/publish.sh user@server https://sentrybell.com HEAD
 ```
-
-The script builds the selected commit for Linux amd64, uploads it over SSH with its SHA-256, and checks public readiness. Set `SENTRYBELL_DEPLOY_PORT` for a different SSH port or `SENTRYBELL_DEPLOY_GOARCH` for a different VM architecture. The installed helper serializes deployments, switches the release symlink, restarts SentryBell, and rolls back if local readiness fails.
-
-## Trader workspace
-
-Open `/ui/` to build price, indicator, fundamental, and news rules. Use the custom JSON option for condition trees and provider options. Active rules can be searched, filtered, deleted, or backtested where applicable. Alert history shows the triggering time, the detection time, and the recorded values. WebSocket updates use the history endpoint to recover missed alerts.
-
-The browser creates a workspace ID on first use and remembers the five most recently used workspaces, with the current one first. Switch from the workspace menu or enter an existing ID. Click outside the menu or press Escape to close it. The public judging deployment uses the API's user ID for scope. Anyone with the ID can access that workspace.
-
-The dashboard sorts alerts by event time, newest first, then by alert ID for equal timestamps. The history period filters by detection time, and the API returns alerts oldest first by detection time.
-
-A Chrome smoke test on public HTTPS created a rule, received the firing over WebSocket, opened its history, deleted the rule, and verified workspace isolation. It also checked the mobile form and ran a 365-day BTC/USD backtest with Twelve Data.
-
-## Evaluation and recovery
-
-Every rule and symbol starts with independent observations. A rule fires on a transition to true and rearms when the condition becomes false. A crossing needs a previous observation for that rule.
-
-FNV-1a routes market ticks into sixteen shards with 256 queued commands each. One goroutine per shard owns its matching state and processes up to 32 queued observations together. FIFO pause markers let the catalog owner coordinate stream-rule mutations with the affected shards before acknowledging the request. Eval symbols stay with the catalog owner so a multi-symbol eval batch can validate and commit atomically.
-
-New standalone price-versus-literal crossings use per-symbol AVL trees for ascending and descending thresholds. A tick visits only the crossed range. The unchanged-price path skips the trees. The first eligible observation is tracked by a durable activation sequence. Compound rules and older rules without activation metadata use the general condition evaluator. Prices in the crossing index use integer units at eight decimal places when the input round-trips exactly. Greater precision or magnitude uses the original numeric value.
-
-An eval batch checks every timestamp against committed and earlier in-batch timestamps before evaluation. Equal timestamps preserve arrival order. One bounded persistence queue feeds PostgreSQL. Neighboring changes from different market shards can share a transaction. Eval batches and rule mutations retain their own transactions. Checkpoints and alerts commit together, and the eval acknowledgment follows commit. The alert ID encodes rule ID, symbol, and event sequence with one allocation. PostgreSQL also enforces that tuple's uniqueness. If the commit outcome is uncertain, the process stops admission and exits. On relaunch it loads committed rules, previous observations and root results before accepting ticks. The writer holds a PostgreSQL session advisory lock for single-process ownership.
-
-Committed alerts enter a separate delivery queue sized for one maximum-size commit of 16,384 alerts. The dispatcher sends them through 32-slot per-client queues. Full delivery queues drop live messages and increase the corresponding health counters. History provides recovery by inclusive `detected_at`, and clients can deduplicate by `alert_id`.
-
-The upstream WebSocket client sends heartbeats, reconnects with bounded jitter, and restores market subscriptions. It reuses its frame buffer and releases buffers larger than 64 KiB. It accepts equal source timestamps in receive order and counts older timestamps as stale. `EVAL:` symbols stay out of subscriptions. The provider documents price timestamps, with no replay cursor or event ID in the payload. On a gap the engine resumes from its last committed observation, and crossings compare observations actually received. A fresh request that repeats an equal-timestamp sequence is indistinguishable from legitimate ticks when the source provides no idempotency key.
-
-## Stream candles and indicators
-
-Rules can use `sma`, `ema`, `rsi`, `macd`, `bbands`, and `roc` at `1min`, `5min`, and `1h`. For example, `{"indicator":{"name":"rsi","interval":"5min","time_period":14}}` reads the last closed RSI value. Use `field` for `macd_signal`, `macd_hist`, `upper_band`, `middle_band`, or `lower_band`. The indicator defaults follow Twelve Data. Supported input series are `open`, `high`, `low`, and `close`. Streaming Bollinger Bands use SMA and support `sd`.
-
-Both the market feed and `/eval/ticks` use UTC time buckets driven by source ticks. The first tick in a new bucket closes the previous observed candle, updates the incremental indicator state, and evaluates rules with the new tick price. Empty buckets are skipped. The alert retains that firing tick's timestamp. A crossing compares the respective price and indicator values observed on the previous tick with the current values.
-
-On market rule creation the engine fetches closed `/time_series` candles through the shared REST client before acquiring shard ownership. Pending warm-up bars that overlap the first source tick's candle are discarded. `EVAL:` symbols never request REST warm-up. Candles and accumulators are checkpointed in the same PostgreSQL transaction as rule progress and alerts. For each symbol the engine bounds active configurations and retains 256 recent candles per interval to seed newly added configurations.
-
-Daily indicators and fundamentals belong to daily backtests. Combining either with stream indicators returns an actionable 400. Price operands can be combined with stream indicators.
-
-## Daily backtests
-
-Backtests read an immutable snapshot of the user's rule and evaluate each symbol independently using the shared condition tree. The price operand is the daily close. Indicator values come from the corresponding Twelve Data endpoint and are joined to candles by date. A missing indicator value makes comparisons with that operand false. Two earlier candles seed the prior operands and condition state when available. Backtest results stay out of live alert history.
-
-Crypto and forex use the provider's UTC daily dates. Equities use exchange-local dates and include a same-day candle when Twelve Data reports the regular session closed and the next open on a later date. A same-day equity candle is omitted if closure cannot be verified. The last N means N observed closed candles, including gaps in exchange calendars.
-
-Daily indicator definitions use `interval: "1day"` and support Twelve Data parameters such as `time_period` and `series_type`. For multi-output indicators, use `field` to select the output when there is no default. The Twelve Data indicator catalog supplies allowed parameters and outputs. Daily definitions with indicators or fundamental fields are used by backtests. Price-only rules can also evaluate live ticks.
-
-Use a field operand such as `{"field":"earnings.earnings.0.eps_actual"}` or `{"field":"statistics.valuations_metrics.trailing_pe"}`. The first component names the Twelve Data endpoint. The rest select JSON object keys and zero-based array indices. Endpoint-named response wrappers can be written explicitly or omitted when the first key is absent at the top level. Each symbol gets one snapshot of current values for the entire backtest, including its initial lookback bars. Missing and nonnumeric values make the containing comparison false. The instrument type determines whether issuer earnings apply, so funds can use fund statistics while their issuer earnings stay unavailable.
-
-The engine shares 610 REST credits per UTC minute across backtests, stream warm-up, daily refresh, and news polling. Each upstream call spends one credit under the hackathon contract. Daily refresh and news use up to 500 credits and six of eight concurrent REST slots, leaving the rest available to foreground requests. A provider `429` pauses new requests from both groups until the next UTC minute. Backtests can use cached data during the pause. A cold request propagates the next eligible minute in `Retry-After`. WebSocket subscriptions use a separate allowance.
-
-Four workers refresh active backtest inputs, with five minutes between sweeps. The catalog hands over immutable rule snapshots before any provider I/O. Workers group candles per symbol, fundamentals per symbol and endpoint, and indicators by their provider query. Price-only market rules are also eligible for backtests and can share preloaded candles. A refresh worker waits at the credit boundary and resumes the same symbol. The backtest route admits up to 256 requests with at most 24 executing at once and one 12-second deadline for waiting and execution. The PostgreSQL pool has 12 connections, including one reserved for the durable writer.
-
-Backtests and the refresher share PostgreSQL snapshots and in-flight requests. Candle queries use the latest eligible closed date as their upper bound. Indicator queries use the last actual candle date. If the provider has yet to publish a row for the requested candle date, the engine uses the latest available closed observation and rechecks within the next refresh cycles after a 20-minute cache lifetime. Fundamental snapshots expire after 18 hours and are decoded once per endpoint during a backtest. The cache prunes expired entries and caps retained rows at 65,536 on each sweep. Snapshots can be reused after a process restart.
-
-## News and earnings
-
-Use the same rule endpoint to watch for new press releases for market symbols.
-
-```json
-{"name":"NVDA press releases","symbols":["NVDA"],"condition":{"news":{}}}
-```
-
-By default the rule starts with publications at or after its creation time. Set `condition.news.lookback_hours` between 1 and 168 to include recent releases already published when the rule is created. For example, `{"news":{"lookback_hours":24}}` includes the preceding day. The worker polls Twelve Data `/press_releases` for active news symbols roughly every 20 seconds, sharing the REST budget with daily backtests. Reads are outside the catalog gate. The gate rechecks active subscriptions and the publication cutoff before writing alerts.
-
-The provider's publication ID is stored with each alert. A PostgreSQL uniqueness constraint on `(rule_id, symbol, news_item_id)` keeps repeats from generating a second alert, including retries and restarts. A single publication can alert two rules or two symbols independently. News alerts use the publication timestamp as `triggered_at`. Their values include `news_id`, `title`, and `source` when supplied. News rules appear in the existing rules API and their alerts appear in the existing user-scoped history. Daily earnings remain available through `field`, including `earnings.earnings.0.surprise_prc`.
-
-Run the official evaluator from the organizers' `evals` directory. First run the implemented sections and save the stream state. Send `SIGKILL` to SentryBell alone, restart it against the same database, and run the restart phase.
-
-```sh
-python3 run_evals.py --url "$SENTRYBELL_PUBLIC_URL" --only validation,crud,daily,fundamentals,stream --save-state /tmp/sentrybell-eval-state.json
-python3 run_evals.py --url "$SENTRYBELL_PUBLIC_URL" --after-restart /tmp/sentrybell-eval-state.json
-```
-
-## Verified release
-
-The official evaluator passed on the public HTTPS release with the hackathon Twelve Data key. The Level 6 fundamentals section passed 3/3. The public evaluator has no news section. An independent Level 8 check against the public release ingested two live NVDA releases with a 24-hour lookback. Both alerted two separate rules once each. Repeat polls and a hard restart left the original alerts intact with no duplicates. A PostgreSQL integration test verifies that the same provider ID can alert separate rules and symbols. Level 1 daily backtests passed 13/13, Level 2 live stream passed 9/9, and Level 3 restart passed 3/3 after `kill -9`. Validation passed 8/8 and CRUD 5/5. BTC/USD, ETH/USD, and EUR/USD produced the expected live results. After restart, rules and alert counts survived and a new live rule fired within 30 seconds. A public WebSocket check also verified that an indexed crossing used its durable previous price after the restart and produced a distinct alert at an equal source timestamp.
-
-The public evaluator has no Level 4 section. An independent check compared 180 indicator outputs to Twelve Data on the same closed BTC/USD candles at all three stream intervals. A public API replay of 9,219 ticks rebuilt those candles and checked all ten alert outputs per interval. Max relative error was 0.00000014%, inside the 0.5% requirement. A live BTC/USD rule confirmed that its SMA was ready on a source tick after REST warm-up. After SIGKILL, the open candle and EMA state recovered from PostgreSQL, and a repeated tick at the next candle boundary produced exactly one alert.
-
-Independent checks cover multi-symbol atomic rejection, visibility after acknowledgment, nanosecond event time, inclusive history filtering, dynamic indicator crossings, missing indicator observations, zero-based fundamental indices, the live statistics endpoint, missing ETF earnings, and rearming after restart. The Level 7 release's stream regression measured 56.083 s median and 56.876 s maximum from source timestamp to detection. Level 5 latency remains unverified.
-
-## Local load verification
-
-A local run drove 6,144 provider-style WebSocket ticks at about 5,000 ticks/s through PostgreSQL with 256 users, 2,048 rules, and 256 symbols. All 3,072 expected alerts were present in history. Across 384 alerts sampled on 32 WebSocket clients, source-to-durable-delivery latency was 1.32 ms at p50 and 3.90 ms at p99. The engine reported zero market rejections, persistence failures, dispatcher drops, and slow-client drops in that run. This measures a generated workload on one machine.
-
-On the same machine, the in-memory benchmark with 1,024 thresholds outside the swept range went from 150–154 μs per tick to 4.0–4.2 μs through the new queues. The isolated threshold matcher took about 65 ns with zero allocations. Each stable alert ID took about 50 ns with one allocation.
-
-The public evaluator has no Level 7 section. The independent refresh test runs four workers over 2,048 instruments shared by 256 users. One cold sweep fetched 10,242 responses, including two distinct fundamental endpoints per instrument. With the clock fixed, the second sweep used the same snapshots and made zero upstream requests. Separate checks cover the last closed trading day through a weekend and session close, fundamental expiration, persistence across PostgreSQL store reopen, and 2,440 charged requests across four simulated minutes with a provider `429` test.
-
-On public HTTPS, 32 concurrent backtests matched the exact last closed BTC/USD candle returned by live Twelve Data, dated 2026-12-11. The thousands-of-instruments run used a simulated provider.
