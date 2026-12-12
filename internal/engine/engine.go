@@ -68,6 +68,7 @@ type Change struct {
 	Delete *rules.Rule
 	States map[string]*SymbolState // nil removes a symbol's checkpoint.
 	Alerts []Alert
+	News   *NewsWrite
 }
 
 type Store interface {
@@ -92,6 +93,7 @@ type Engine struct {
 	failed        chan struct{}
 	byUser        map[string]map[string]*rules.Rule
 	bySymbol      map[string][]*rules.Rule
+	byNewsSymbol  map[string][]*rules.Rule
 	states        map[string]*SymbolState
 	ruleCount     int
 	evalSymbols   int
@@ -114,7 +116,7 @@ func New(ctx context.Context, store Store) (*Engine, error) {
 		store: store, now: time.Now, waiters: make(chan struct{}, 64),
 		gate: make(chan struct{}, 1), failed: make(chan struct{}),
 		byUser: make(map[string]map[string]*rules.Rule), bySymbol: make(map[string][]*rules.Rule),
-		states: states,
+		states: states, byNewsSymbol: make(map[string][]*rules.Rule),
 	}
 	if e.states == nil {
 		e.states = make(map[string]*SymbolState)
@@ -210,7 +212,12 @@ func (e *Engine) add(rule *rules.Rule) {
 	}
 	e.byUser[rule.User][rule.ID] = rule
 	e.ruleCount++
-	if rule.Daily {
+	if rule.News != nil {
+		for _, symbol := range rule.Symbols {
+			e.byNewsSymbol[symbol] = append(e.byNewsSymbol[symbol], rule)
+		}
+	}
+	if !rule.IsStream() {
 		return
 	}
 	for _, symbol := range rule.Symbols {
@@ -230,16 +237,20 @@ func (e *Engine) Create(ctx context.Context, user string, rule rules.Rule) (stri
 	if e.ruleCount >= maxRules || len(e.byUser[user]) >= maxUserRules {
 		return "", ErrCapacity
 	}
-	marketSymbols := e.marketSymbols
+	marketSymbols, newsSymbols := e.marketSymbols, len(e.byNewsSymbol)
 	for _, symbol := range rule.Symbols {
-		if !rule.Daily && !strings.HasPrefix(symbol, rules.EvalPrefix) && len(e.bySymbol[symbol]) == 0 {
+		if rule.IsStream() && !strings.HasPrefix(symbol, rules.EvalPrefix) && len(e.bySymbol[symbol]) == 0 {
 			marketSymbols++
 		}
+		if rule.News != nil && len(e.byNewsSymbol[symbol]) == 0 {
+			newsSymbols++
+		}
 	}
-	if marketSymbols > maxFeedSymbols {
+	if marketSymbols > maxFeedSymbols || newsSymbols > maxNewsSymbols {
 		return "", ErrCapacity
 	}
 	rule.ID, rule.User = rand.Text(), user
+	rule.CreatedAt = e.now().UTC().Truncate(time.Microsecond)
 	if err := e.commit(ctx, Change{Create: &rule}); err != nil {
 		return "", err
 	}
@@ -291,7 +302,7 @@ func (e *Engine) Delete(ctx context.Context, user, id string) error {
 		return ErrNotFound
 	}
 	changed := make(map[string]*SymbolState)
-	if !rule.Daily {
+	if rule.IsStream() {
 		for _, symbol := range rule.Symbols {
 			state := e.states[symbol]
 			if state == nil {
@@ -317,8 +328,18 @@ func (e *Engine) Delete(ctx context.Context, user, id string) error {
 		delete(e.byUser, user)
 	}
 	e.ruleCount--
+	if rule.News != nil {
+		for _, symbol := range rule.Symbols {
+			remaining := slices.DeleteFunc(e.byNewsSymbol[symbol], func(candidate *rules.Rule) bool { return candidate.ID == id })
+			if len(remaining) == 0 {
+				delete(e.byNewsSymbol, symbol)
+			} else {
+				e.byNewsSymbol[symbol] = remaining
+			}
+		}
+	}
 	previousMarketSymbols := e.marketSymbols
-	if !rule.Daily {
+	if rule.IsStream() {
 		for _, symbol := range rule.Symbols {
 			remaining := slices.DeleteFunc(e.bySymbol[symbol], func(candidate *rules.Rule) bool { return candidate.ID == id })
 			if len(remaining) > 0 {

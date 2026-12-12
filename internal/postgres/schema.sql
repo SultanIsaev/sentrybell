@@ -23,3 +23,13 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 
 CREATE INDEX IF NOT EXISTS alerts_user_detected_idx ON alerts (user_id, detected_at, ord);
+
+
+ALTER TABLE rules ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+
+ALTER TABLE alerts ADD COLUMN IF NOT EXISTS news_item_id text;
+ALTER TABLE alerts ALTER COLUMN event_seq DROP NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS alerts_news_identity_idx
+    ON alerts (rule_id, symbol, news_item_id)
+    WHERE news_item_id IS NOT NULL;

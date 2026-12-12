@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const EvalPrefix = "EVAL:"
@@ -23,10 +24,14 @@ type Definition struct {
 type Rule struct {
 	ID string `json:"rule_id"`
 	Definition
-	User     string     `json:"-"`
-	Compiled *Condition `json:"-"`
-	Daily    bool       `json:"-"`
+	User      string         `json:"-"`
+	Compiled  *Condition     `json:"-"`
+	Daily     bool           `json:"-"`
+	News      *NewsCondition `json:"-"`
+	CreatedAt time.Time      `json:"-"`
 }
+
+func (r Rule) IsStream() bool { return !r.Daily && r.News == nil }
 
 type Condition struct {
 	branches []*Condition
@@ -186,6 +191,10 @@ func Compile(def Definition) (Rule, error) {
 		}
 	}
 	def.Symbols = symbols
+	news, err := compileNews(def.Condition, symbols)
+	if err != nil || news != nil {
+		return Rule{Definition: def, News: news}, err
+	}
 	var nodes int
 	var daily bool
 	condition, err := compileCondition(def.Condition, "condition", 1, &nodes, &daily)
@@ -210,6 +219,9 @@ func compileCondition(data json.RawMessage, path string, depth int, nodes *int, 
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(data, &obj); err != nil || len(obj) == 0 {
 		return nil, fmt.Errorf("%s must be a condition object", path)
+	}
+	if _, exists := obj["news"]; exists {
+		return nil, fmt.Errorf("%s.news must be the entire rule condition", path)
 	}
 	for _, name := range []string{"all", "any"} {
 		raw, exists := obj[name]

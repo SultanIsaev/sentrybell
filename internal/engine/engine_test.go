@@ -16,6 +16,7 @@ type memoryStore struct {
 	rules  map[string]rules.Rule
 	states map[string]*SymbolState
 	alerts []Alert
+	news   []NewsWrite
 	fail   error
 }
 
@@ -49,6 +50,9 @@ func (m *memoryStore) Apply(_ context.Context, change Change) error {
 		}
 	}
 	m.alerts = append(m.alerts, change.Alerts...)
+	if change.News != nil {
+		m.news = append(m.news, *change.News)
+	}
 	return nil
 }
 

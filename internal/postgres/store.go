@@ -65,18 +65,19 @@ func (s *Store) Close() {
 }
 
 func (s *Store) Load(ctx context.Context) ([]rules.Rule, map[string]*engine.SymbolState, error) {
-	ruleRows, err := s.owner.Query(ctx, "SELECT id, user_id, definition FROM rules ORDER BY id")
+	ruleRows, err := s.owner.Query(ctx, "SELECT id, user_id, definition, created_at FROM rules ORDER BY id")
 	if err != nil {
 		return nil, nil, err
 	}
 	compiled, err := pgx.CollectRows(ruleRows, func(row pgx.CollectableRow) (rules.Rule, error) {
 		var def rules.Definition
 		var id, user string
-		if err := row.Scan(&id, &user, &def); err != nil {
+		var createdAt time.Time
+		if err := row.Scan(&id, &user, &def, &createdAt); err != nil {
 			return rules.Rule{}, err
 		}
 		rule, err := rules.Compile(def)
-		rule.ID, rule.User = id, user
+		rule.ID, rule.User, rule.CreatedAt = id, user, createdAt.UTC()
 		return rule, err
 	})
 	if err != nil {
@@ -117,7 +118,7 @@ func (s *Store) Apply(ctx context.Context, change engine.Change) error {
 
 	var batch pgx.Batch
 	if rule := change.Create; rule != nil {
-		batch.Queue("INSERT INTO rules (id, user_id, definition) VALUES ($1, $2, $3)", rule.ID, rule.User, rule.Definition)
+		batch.Queue("INSERT INTO rules (id, user_id, definition, created_at) VALUES ($1, $2, $3, $4)", rule.ID, rule.User, rule.Definition, rule.CreatedAt)
 	}
 	if rule := change.Delete; rule != nil {
 		batch.Queue("DELETE FROM rules WHERE user_id = $1 AND id = $2", rule.User, rule.ID)
@@ -145,6 +146,19 @@ func (s *Store) Apply(ctx context.Context, change engine.Change) error {
 			}))
 		if err != nil {
 			return fmt.Errorf("write alerts: %w", err)
+		}
+	}
+
+	if news := change.News; news != nil {
+		// The alert is its own durable deduplication record. News has no
+		// tick event_seq and therefore cannot collide with tick firings.
+		if _, err := tx.Exec(ctx, `INSERT INTO alerts
+		    (alert_id, rule_id, user_id, symbol, triggered_at, detected_at, values_at_firing, news_item_id)
+		    SELECT rule_id || '/news/' || length($1::text)::text || ':' || $1 || '/' || $2, rule_id, user_id, $1, $3, $4, $5, $2
+		    FROM unnest($6::text[], $7::text[]) AS targets(rule_id, user_id)
+		    ON CONFLICT (rule_id, symbol, news_item_id) WHERE news_item_id IS NOT NULL DO NOTHING`,
+			news.Symbol, news.ItemID, news.TriggeredAt.Format(time.RFC3339Nano), news.DetectedAt, news.Values, news.RuleIDs, news.UserIDs); err != nil {
+			return fmt.Errorf("write news alerts: %w", err)
 		}
 	}
 
