@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: SentryBell
   version: 0.1.0
-  description: Price alerts from live and evaluator ticks, and historical backtests over closed daily candles with fundamental snapshots.
+  description: Price alerts from live and evaluator ticks, and historical backtests over closed daily candles with fundamental snapshots, and alerts for Twelve Data press releases.
 paths:
   /users/{user_id}/rules:
     parameters:
@@ -173,7 +173,7 @@ components:
           minItems: 1
           maxItems: 64
           items: {type: string}
-        condition: {$ref: '#/components/schemas/Condition'}
+        condition: {$ref: '#/components/schemas/RuleCondition'}
     Rule:
       type: object
       required: [rule_id, name, symbols, condition]
@@ -181,7 +181,25 @@ components:
         rule_id: {type: string}
         name: {type: string}
         symbols: {type: array, items: {type: string}}
-        condition: {$ref: '#/components/schemas/Condition'}
+        condition: {$ref: '#/components/schemas/RuleCondition'}
+    RuleCondition:
+      oneOf:
+        - $ref: '#/components/schemas/Condition'
+        - type: object
+          additionalProperties: false
+          required: [news]
+          properties:
+            news:
+              type: object
+              additionalProperties: false
+              description: Fires once for each Twelve Data press release per rule and symbol.
+              properties:
+                lookback_hours:
+                  type: integer
+                  minimum: 0
+                  maximum: 168
+                  default: 0
+                  description: Optional hours of recent releases to consider when creating the rule. Zero starts at rule creation.
     Condition:
       oneOf:
         - type: object

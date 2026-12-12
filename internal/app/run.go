@@ -15,6 +15,7 @@ import (
 	"sentrybell/internal/daily"
 	"sentrybell/internal/engine"
 	"sentrybell/internal/feed"
+	"sentrybell/internal/news"
 	"sentrybell/internal/postgres"
 	"sentrybell/internal/twelvedata"
 )
@@ -60,13 +61,15 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 	ready.Store(true)
 	rest := twelvedata.New(key)
 	backtest := daily.New(daily.NewProvider(rest))
+	newsFeed := &news.Feed{Source: news.NewProvider(rest), Logger: logger}
 	handler := api.New(e, store, backtest, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if !ready.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ready": ready.Load(), "feed_enabled": enableFeed, "feed": market.Stats(), "engine": e.Stats(),
+			"ready": ready.Load(), "feed_enabled": enableFeed, "feed": market.Stats(),
+			"news_enabled": key != "", "news": newsFeed.Stats(), "engine": e.Stats(),
 		})
 	}), logger)
 	server := &http.Server{
@@ -85,7 +88,14 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 			market.Run(feedCtx, e)
 		}
 	}()
-	logger.Info("engine ready", "addr", addr, "feed_enabled", enableFeed)
+	newsDone := make(chan struct{})
+	go func() {
+		defer close(newsDone)
+		if key != "" {
+			newsFeed.Run(feedCtx, e)
+		}
+	}()
+	logger.Info("engine ready", "addr", addr, "feed_enabled", enableFeed, "news_enabled", key != "")
 	select {
 	case <-ctx.Done():
 	case <-e.Failed():
@@ -102,5 +112,6 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 	}
 	// The feed's database operations have a deadline shorter than grace.
 	<-feedDone
+	<-newsDone
 	return err
 }
