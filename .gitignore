@@ -1,6 +1,7 @@
 /.idea/
 /.env
 /.env.*
+!/.env.example
 /dist/
 /sentrybell
 /ai-transcripts/

@@ -1,0 +1,36 @@
+services:
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    stop_grace_period: 25s
+    ports:
+      - "127.0.0.1:${SENTRYBELL_LOCAL_PORT:-8080}:8080"
+    environment:
+      SENTRYBELL_HTTP_ADDR: '0.0.0.0:8080'
+      SENTRYBELL_DATABASE_URL: 'host=db port=5432 dbname=sentrybell user=sentrybell sslmode=disable'
+      PGPASSWORD: ${POSTGRES_PASSWORD:-sentrybell-local}
+      TWELVE_DATA_API_KEY: ${TWELVE_DATA_API_KEY:-}
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8080/healthz']
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: sentrybell
+      POSTGRES_USER: sentrybell
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentrybell-local}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, '127.0.0.1', -U, sentrybell, -d, sentrybell]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+volumes:
+  postgres-data:
