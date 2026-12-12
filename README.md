@@ -1,6 +1,6 @@
 # SentryBell
 
-SentryBell evaluates user-scoped price rules on Twelve Data's WebSocket, runs historical daily backtests with fundamental fields, and accepts deterministic ticks from the public grading API. PostgreSQL stores rules, evaluation checkpoints, and alert history.
+SentryBell evaluates user-scoped price rules on Twelve Data's WebSocket, runs historical daily backtests with fundamental fields, watches company press releases, and accepts deterministic ticks from the public grading API. PostgreSQL stores rules, evaluation checkpoints, and alert history.
 
 ## Run
 
@@ -42,6 +42,18 @@ Use a field operand such as `{"field":"earnings.earnings.0.eps_actual"}` or `{"f
 
 The engine shares one 610-credit REST budget per UTC minute across all backtests. Each upstream call spends one credit under the hackathon contract. A bounded cache and in-flight coalescing share candle, indicator, catalog, market-state, and fundamental responses across users. Fundamental documents are cached for up to one hour and decoded once per endpoint in each symbol's snapshot. A provider `429` blocks new REST calls until the next minute. WebSocket subscriptions consume a separate provider allowance.
 
+## News and earnings
+
+Use the same rule endpoint to watch for new press releases for market symbols.
+
+```json
+{"name":"NVDA press releases","symbols":["NVDA"],"condition":{"news":{}}}
+```
+
+By default the rule starts with publications at or after its creation time. Set `condition.news.lookback_hours` between 1 and 168 to include recent releases already published when the rule is created. For example, `{"news":{"lookback_hours":24}}` includes the preceding day. The worker polls Twelve Data `/press_releases` for active news symbols roughly every 20 seconds, sharing the REST budget with daily backtests. Reads are outside the engine gate. The gate rechecks active subscriptions and the publication cutoff before writing alerts.
+
+The provider's publication ID is stored with each alert. A PostgreSQL uniqueness constraint on `(rule_id, symbol, news_item_id)` keeps repeats from generating a second alert, including retries and restarts. A single publication can alert two rules or two symbols independently. News alerts use the publication timestamp as `triggered_at`. Their values include `news_id`, `title`, and `source` when supplied. News rules appear in the existing rules API and their alerts appear in the existing user-scoped history. Daily earnings remain available through `field`, including `earnings.earnings.0.surprise_prc`.
+
 Run the official evaluator from the organizers' `evals` directory. First run the implemented sections and save the stream state. Send `SIGKILL` to SentryBell alone, restart it against the same database, and run the restart phase.
 
 ```sh
@@ -51,6 +63,6 @@ python3 run_evals.py --url "$SENTRYBELL_PUBLIC_URL" --after-restart /tmp/sentryb
 
 ## Verified release
 
-The official evaluator passed on the public HTTPS release with the hackathon Twelve Data key. The Level 6 fundamentals section passed 3/3. Level 1 daily backtests passed 13/13, Level 2 live stream passed 9/9, and Level 3 restart passed 3/3 after `kill -9`. Validation passed 8/8 and CRUD 5/5. BTC/USD, ETH/USD, and EUR/USD produced the expected live results. After restart, rules and alert counts survived and a new live rule fired within 30 seconds.
+The official evaluator passed on the public HTTPS release with the hackathon Twelve Data key. The Level 6 fundamentals section passed 3/3. The public evaluator has no news section. An independent Level 8 check against the public release ingested two live NVDA releases with a 24-hour lookback. Both alerted two separate rules once each. Repeat polls and a hard restart left the original alerts intact with no duplicates. A PostgreSQL integration test verifies that the same provider ID can alert separate rules and symbols. Level 1 daily backtests passed 13/13, Level 2 live stream passed 9/9, and Level 3 restart passed 3/3 after `kill -9`. Validation passed 8/8 and CRUD 5/5. BTC/USD, ETH/USD, and EUR/USD produced the expected live results. After restart, rules and alert counts survived and a new live rule fired within 30 seconds.
 
-Independent checks cover multi-symbol atomic rejection, visibility after acknowledgment, nanosecond event time, inclusive history filtering, dynamic indicator crossings, missing indicator observations, zero-based fundamental indices, the live statistics endpoint, missing ETF earnings, and rearming after restart. The latest stream regression measured 12.122 s median and 13.018 s maximum from source timestamp to detection, so it does not verify Level 5 latency.
+Independent checks cover multi-symbol atomic rejection, visibility after acknowledgment, nanosecond event time, inclusive history filtering, dynamic indicator crossings, missing indicator observations, zero-based fundamental indices, the live statistics endpoint, missing ETF earnings, and rearming after restart. The latest stream regression measured 53.077 s median and 56.154 s maximum from source timestamp to detection, so it does not verify Level 5 latency.
