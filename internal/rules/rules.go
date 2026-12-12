@@ -46,12 +46,14 @@ type operand struct {
 	value     float64
 	price     bool
 	indicator *Indicator
+	field     Field
 }
 
 type Observation struct {
 	Price      float64
 	Valid      bool
 	Indicators map[Indicator]float64
+	Fields     map[Field]float64
 }
 
 func (o operand) resolve(observation Observation) (float64, bool) {
@@ -60,6 +62,10 @@ func (o operand) resolve(observation Observation) (float64, bool) {
 	}
 	if o.indicator != nil {
 		value, ok := observation.Indicators[*o.indicator]
+		return value, ok
+	}
+	if o.field != "" {
+		value, ok := observation.Fields[o.field]
 		return value, ok
 	}
 	return o.value, true
@@ -131,20 +137,26 @@ func (c *Condition) collectValues(current Observation, comparisons *[][2]float64
 // Indicators returns the unique data series required by a compiled condition.
 func (c *Condition) Indicators() []Indicator {
 	var indicators []Indicator
-	c.collectIndicators(&indicators, make(map[Indicator]bool))
+	seen := make(map[Indicator]bool)
+	c.visitOperands(func(operand operand) {
+		spec := operand.indicator
+		if spec != nil && !seen[*spec] {
+			seen[*spec] = true
+			indicators = append(indicators, *spec)
+		}
+	})
 	return indicators
 }
 
-func (c *Condition) collectIndicators(indicators *[]Indicator, seen map[Indicator]bool) {
-	for _, branch := range c.branches {
-		branch.collectIndicators(indicators, seen)
-	}
-	for _, spec := range []*Indicator{c.left.indicator, c.right.indicator} {
-		if spec != nil && !seen[*spec] {
-			seen[*spec] = true
-			*indicators = append(*indicators, *spec)
+func (c *Condition) visitOperands(visit func(operand)) {
+	if c.branches != nil {
+		for _, branch := range c.branches {
+			branch.visitOperands(visit)
 		}
+		return
 	}
+	visit(c.left)
+	visit(c.right)
 }
 
 func Symbol(input string) (string, error) {
@@ -297,5 +309,17 @@ func compileOperand(data json.RawMessage, path string, daily *bool) (operand, er
 			Name: strings.ToLower(strings.TrimSpace(indicator.Name)), Field: field, Options: string(parameters),
 		}}, nil
 	}
-	return operand{}, fmt.Errorf("%s must use value, price or a daily indicator", path)
+	if raw, ok := obj["field"]; ok {
+		var input string
+		if err := json.Unmarshal(raw, &input); err != nil {
+			return operand{}, fmt.Errorf("%s.field must be an endpoint and path string", path)
+		}
+		field, err := parseField(input)
+		if err != nil {
+			return operand{}, fmt.Errorf("%s.field: %w", path, err)
+		}
+		*daily = true
+		return operand{field: field}, nil
+	}
+	return operand{}, fmt.Errorf("%s must use value, price, a daily indicator or a fundamental field", path)
 }
