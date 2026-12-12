@@ -265,6 +265,21 @@ func (e *Engine) List(ctx context.Context, user string) ([]rules.Rule, error) {
 	return list, nil
 }
 
+// Get returns an immutable rule snapshot without retaining ownership during
+// historical data retrieval and evaluation.
+func (e *Engine) Get(ctx context.Context, user, id string) (rules.Rule, error) {
+	unlock, err := e.acquire(ctx)
+	if err != nil {
+		return rules.Rule{}, err
+	}
+	defer unlock()
+	rule := e.byUser[user][id]
+	if rule == nil {
+		return rules.Rule{}, ErrNotFound
+	}
+	return *rule, nil
+}
+
 func (e *Engine) Delete(ctx context.Context, user, id string) error {
 	unlock, err := e.acquire(ctx)
 	if err != nil {

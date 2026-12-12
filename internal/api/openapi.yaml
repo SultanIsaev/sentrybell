@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: SentryBell
   version: 0.1.0
-  description: Price alerts from live and evaluator ticks. Daily indicator definitions can be stored for compatibility with the grading API.
+  description: Price alerts from live and evaluator ticks, and historical backtests over closed daily candles.
 paths:
   /users/{user_id}/rules:
     parameters:
@@ -54,6 +54,34 @@ paths:
       operationId: deleteRule
       responses:
         '204': {description: Rule deleted. Historical alerts are retained.}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {description: User has no rule with that ID.}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /users/{user_id}/rules/{rule_id}/backtest:
+    parameters:
+      - $ref: '#/components/parameters/UserID'
+      - name: rule_id
+        in: path
+        required: true
+        schema: {type: string}
+      - name: days
+        in: query
+        description: Number of closed trading candles per symbol.
+        schema: {type: integer, minimum: 1, maximum: 365, default: 30}
+    get:
+      operationId: backtestRule
+      responses:
+        '200':
+          description: Historical firings in date order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [alerts]
+                properties:
+                  alerts:
+                    type: array
+                    items: {$ref: '#/components/schemas/BacktestAlert'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '404': {description: User has no rule with that ID.}
         '503': {$ref: '#/components/responses/Unavailable'}
@@ -195,12 +223,13 @@ components:
           properties:
             indicator:
               type: object
-              description: Stored as a daily definition and excluded from live evaluation.
+              description: Daily indicator. Pass supported Twelve Data parameters directly and specify field for a multi-output indicator when needed.
               required: [name, interval]
               properties:
                 name: {type: string, minLength: 1}
                 interval: {const: 1day}
                 time_period: {type: integer, minimum: 1}
+                field: {type: string}
     Tick:
       type: object
       additionalProperties: false
@@ -209,6 +238,13 @@ components:
         symbol: {type: string, pattern: '^EVAL:.+'}
         price: {type: number}
         timestamp: {type: string, format: date-time}
+    BacktestAlert:
+      type: object
+      required: [symbol, triggered_at, values]
+      properties:
+        symbol: {type: string}
+        triggered_at: {type: string, format: date}
+        values: {type: object}
     Alert:
       type: object
       required: [alert_id, rule_id, symbol, triggered_at, detected_at, values]

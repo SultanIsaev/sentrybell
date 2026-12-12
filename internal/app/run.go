@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"sentrybell/internal/api"
+	"sentrybell/internal/daily"
 	"sentrybell/internal/engine"
 	"sentrybell/internal/feed"
 	"sentrybell/internal/postgres"
+	"sentrybell/internal/twelvedata"
 )
 
 func Run(ctx context.Context, logger *slog.Logger) error {
@@ -56,7 +58,9 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 	market := &feed.Feed{URL: wsURL, APIKey: key, Logger: logger}
 	var ready atomic.Bool
 	ready.Store(true)
-	handler := api.New(e, store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	rest := twelvedata.New(key)
+	backtest := daily.New(daily.NewProvider(rest))
+	handler := api.New(e, store, backtest, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if !ready.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)

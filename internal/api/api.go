@@ -9,19 +9,28 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"sentrybell/internal/daily"
 	"sentrybell/internal/engine"
 	"sentrybell/internal/rules"
+	"sentrybell/internal/twelvedata"
 )
 
 type RuleEngine interface {
 	Create(context.Context, string, rules.Rule) (string, error)
 	List(context.Context, string) ([]rules.Rule, error)
+	Get(context.Context, string, string) (rules.Rule, error)
 	Delete(context.Context, string, string) error
 	ApplyEval(context.Context, []engine.Tick) error
+}
+
+type Backtest interface {
+	Run(context.Context, rules.Rule, int) ([]daily.Alert, error)
 }
 
 type History interface {
@@ -32,13 +41,14 @@ type History interface {
 var openAPI []byte
 
 type Server struct {
-	engine RuleEngine
-	store  History
-	logger *slog.Logger
+	engine   RuleEngine
+	store    History
+	backtest Backtest
+	logger   *slog.Logger
 }
 
-func New(rules RuleEngine, store History, health http.Handler, logger *slog.Logger) http.Handler {
-	s := Server{engine: rules, store: store, logger: logger}
+func New(rules RuleEngine, store History, backtest Backtest, health http.Handler, logger *slog.Logger) http.Handler {
+	s := Server{engine: rules, store: store, backtest: backtest, logger: logger}
 	mux := http.NewServeMux()
 	mux.Handle("GET /healthz", health)
 	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, _ *http.Request) {
@@ -50,6 +60,7 @@ func New(rules RuleEngine, store History, health http.Handler, logger *slog.Logg
 	mux.Handle("POST /users/{user_id}/rules", limit(budget, http.HandlerFunc(s.create)))
 	mux.Handle("GET /users/{user_id}/rules", limit(budget, http.HandlerFunc(s.list)))
 	mux.Handle("DELETE /users/{user_id}/rules/{rule_id}", limit(budget, http.HandlerFunc(s.delete)))
+	mux.Handle("GET /users/{user_id}/rules/{rule_id}/backtest", limit(make(chan struct{}, 8), http.HandlerFunc(s.runBacktest)))
 	mux.Handle("GET /users/{user_id}/alerts", limit(budget, http.HandlerFunc(s.alerts)))
 	mux.Handle("POST /eval/ticks", limit(budget, http.HandlerFunc(s.eval)))
 	return mux
@@ -115,6 +126,46 @@ func (s Server) delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s Server) runBacktest(w http.ResponseWriter, r *http.Request) {
+	user, ok := userID(w, r)
+	if !ok {
+		return
+	}
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid backtest query parameters")
+		return
+	}
+	days := daily.DefaultDays
+	if input, exists := query["days"]; exists {
+		if len(input) != 1 {
+			writeError(w, http.StatusBadRequest, "provide days once")
+			return
+		}
+		days, err = strconv.Atoi(input[0])
+		if err != nil || days < 1 || days > daily.MaxDays {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("days must be an integer between 1 and %d trading days", daily.MaxDays))
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	rule, err := s.engine.Get(ctx, user, r.PathValue("rule_id"))
+	if err != nil {
+		s.respondError(w, r, err)
+		return
+	}
+	alerts, err := s.backtest.Run(ctx, rule, days)
+	if err != nil {
+		s.respondError(w, r, err)
+		return
+	}
+	if alerts == nil {
+		alerts = []daily.Alert{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"alerts": alerts})
 }
 
 func (s Server) alerts(w http.ResponseWriter, r *http.Request) {
@@ -219,12 +270,19 @@ func userID(w http.ResponseWriter, r *http.Request) (string, bool) {
 
 func (s Server) respondError(w http.ResponseWriter, r *http.Request, err error) {
 	var input engine.InputError
+	var rate twelvedata.RateLimitError
 	switch {
 	case errors.As(err, &input), errors.Is(err, engine.ErrHistoryWindow):
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, engine.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, engine.ErrBusy), errors.Is(err, engine.ErrUnavailable):
+	case errors.As(err, &rate):
+		until := time.Until(rate.RetryAt).Round(time.Second)
+		w.Header().Set("Retry-After", strconv.FormatInt(max(int64(until/time.Second), 1), 10))
+		writeError(w, http.StatusServiceUnavailable, rate.Error())
+	case errors.Is(err, twelvedata.ErrDisabled):
+		writeError(w, http.StatusServiceUnavailable, twelvedata.ErrDisabled.Error())
+	case errors.Is(err, engine.ErrBusy), errors.Is(err, engine.ErrUnavailable), errors.Is(err, twelvedata.ErrBusy):
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, engine.ErrCapacity):
