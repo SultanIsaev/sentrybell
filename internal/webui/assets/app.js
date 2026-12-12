@@ -2,12 +2,14 @@
 
 const $ = id => document.getElementById(id);
 const savedWorkspace = 'sentrybell.workspace';
+const savedRecentWorkspaces = 'sentrybell.recentWorkspaces';
+const recentWorkspaceLimit = 5;
 const pageSize = 50;
 const historyLimit = 10000;
 const routeInfo = {
   overview: ['Overview', 'Manage your market alerts and see what fired.'],
   rules: ['Active rules', 'Review the conditions you’re watching.'],
-  history: ['Alert history', 'See what triggered and the values recorded at that moment.'],
+  history: ['Alert history', 'Newest events first. Times are shown in UTC.'],
 };
 const operators = {
   crosses_above: 'crosses above', crosses_below: 'crosses below', gt: 'is above',
@@ -16,21 +18,39 @@ const operators = {
 const indicatorNames = {sma: 'SMA', ema: 'EMA', rsi: 'RSI', macd: 'MACD', bbands: 'Bollinger Bands', roc: 'ROC'};
 const formatTime = new Intl.DateTimeFormat('en', {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'UTC'});
 const state = {
-  scope: initialWorkspace(), page: '', rules: [], alerts: [], days: 7,
+  scope: initialWorkspace(), recentWorkspaces: recentWorkspaces(), page: '', rules: [], alerts: [], days: 7,
   scopeVersion: 0, rulesVersion: 0, historyVersion: 0, rulesLoading: true, alertsLoading: true,
   rulesError: '', alertsError: '', query: '', type: 'all', limit: pageSize,
   socket: null, reconnect: null, delay: 1000, pending: null, liveBatch: [], liveTimer: null,
 };
 
 function initialWorkspace() {
-  try { const stored = localStorage.getItem(savedWorkspace); if (stored) return stored; } catch { /* Storage is optional. */ }
-  const id = 'desk-' + crypto.randomUUID();
-  remember(id);
-  return id;
+  try {
+    const stored = localStorage.getItem(savedWorkspace);
+    if (validWorkspace(stored)) return stored;
+  } catch { /* Storage is optional. */ }
+  return 'desk-' + crypto.randomUUID();
+}
+
+function validWorkspace(id) {
+  return typeof id === 'string' && id.length > 0 && id === id.trim() && id !== '.' && id !== '..' &&
+    new TextEncoder().encode(id).length <= 160 && !/[\/\\\p{Cc}]/u.test(id);
+}
+
+function recentWorkspaces() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(savedRecentWorkspaces));
+    if (Array.isArray(saved)) return [...new Set(saved.filter(validWorkspace))].slice(0, recentWorkspaceLimit);
+  } catch { /* A missing or malformed list starts empty. */ }
+  return [];
 }
 
 function remember(id) {
-  try { localStorage.setItem(savedWorkspace, id); } catch { /* The current session can still use the workspace. */ }
+  state.recentWorkspaces = [id, ...state.recentWorkspaces.filter(saved => saved !== id)].slice(0, recentWorkspaceLimit);
+  try {
+    localStorage.setItem(savedWorkspace, id);
+    localStorage.setItem(savedRecentWorkspaces, JSON.stringify(state.recentWorkspaces));
+  } catch { /* The current session can still use the workspace. */ }
 }
 
 function escaped(value) {
@@ -96,11 +116,20 @@ async function loadAlerts() {
 
 function mergeAlerts(existing, incoming) {
   const combined = new Map();
-  for (const alert of [...existing, ...incoming]) combined.set(alert.alert_id, alert);
+  for (const alert of [...existing, ...incoming]) {
+    // The API emits RFC 3339 UTC. Pad the fractional part so string ordering
+    // includes nanoseconds and treats omitted fractional seconds as zero.
+    const [seconds, fraction = ''] = alert.triggered_at.slice(0, -1).split('.');
+    combined.set(alert.alert_id, {alert, eventTime: seconds + '.' + fraction.padEnd(9, '0')});
+  }
   const cutoff = Date.parse(since());
-  return [...combined.values()].filter(alert => Date.parse(alert.detected_at) >= cutoff)
-    .sort((a, b) => Date.parse(b.detected_at) - Date.parse(a.detected_at) || b.detected_at.localeCompare(a.detected_at))
-    .slice(0, historyLimit);
+  return [...combined.values()].filter(item => Date.parse(item.alert.detected_at) >= cutoff)
+    .sort((a, b) => descending(a.eventTime, b.eventTime) || descending(a.alert.alert_id, b.alert.alert_id))
+    .slice(0, historyLimit).map(item => item.alert);
+}
+
+function descending(a, b) {
+  return a === b ? 0 : a > b ? -1 : 1;
 }
 
 function liveStatus(text, online = false) {
@@ -431,21 +460,52 @@ $('condition-fields').addEventListener('input', event => {
   if (event.target.id === 'indicator-name') updateIndicatorFields();
   updatePreview();
 });
+function closeWorkspace(restoreFocus = false) {
+  $('workspace-menu').hidden = true;
+  $('open-workspace').setAttribute('aria-expanded', 'false');
+  if (restoreFocus) $('open-workspace').focus();
+}
+
+function chooseWorkspace(id) {
+  closeWorkspace(true);
+  if (id !== state.scope) switchWorkspace(id);
+}
+
 $('open-workspace').addEventListener('click', () => {
+  if (!$('workspace-menu').hidden) {
+    closeWorkspace();
+    return;
+  }
   $('workspace-id').value = state.scope;
   showMessage($('workspace-error'), '');
-  $('workspace-dialog').showModal();
-  $('workspace-id').select();
+  $('recent-workspaces').innerHTML = state.recentWorkspaces.map((id, index) =>
+    `<li><button type="button" class="button quiet" data-workspace-index="${index}"${id === state.scope ? ' aria-current="true"' : ''}><span>${escaped(id)}</span>${id === state.scope ? '<span aria-hidden="true">✓</span>' : ''}</button></li>`).join('');
+  $('workspace-menu').hidden = false;
+  $('open-workspace').setAttribute('aria-expanded', 'true');
+});
+$('recent-workspaces').addEventListener('click', event => {
+  const choice = event.target.closest('[data-workspace-index]');
+  if (choice) chooseWorkspace(state.recentWorkspaces[Number(choice.dataset.workspaceIndex)]);
+});
+document.addEventListener('click', event => {
+  if (!$('workspace-menu').hidden && !$('workspace-picker').contains(event.target)) closeWorkspace();
+});
+document.addEventListener('focusin', event => {
+  if (!$('workspace-menu').hidden && !$('workspace-picker').contains(event.target)) closeWorkspace();
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || $('workspace-menu').hidden) return;
+  event.preventDefault();
+  closeWorkspace(true);
 });
 $('workspace-form').addEventListener('submit', event => {
   event.preventDefault();
   const id = $('workspace-id').value.trim();
-  if (!id || new TextEncoder().encode(id).length > 160 || /[\/\\\p{Cc}]/u.test(id)) {
-    showMessage($('workspace-error'), 'Use 1–160 bytes without slashes or control characters.', true);
+  if (!validWorkspace(id)) {
+    showMessage($('workspace-error'), 'Enter a valid workspace ID (1–160 bytes, without slashes or control characters).', true);
     return;
   }
-  $('workspace-dialog').close();
-  if (id !== state.scope) switchWorkspace(id);
+  chooseWorkspace(id);
 });
 
 $('delete-form').addEventListener('submit', async event => {

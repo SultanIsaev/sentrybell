@@ -21,7 +21,18 @@
     <div class="workspace">
       <header class="topbar">
         <div class="stream-status"><span id="live-dot" class="dot"></span><span id="live-label">Connecting live updates</span></div>
-        <button id="open-workspace" class="button quiet" type="button"><span class="avatar" aria-hidden="true">W</span><span id="workspace-label">Workspace</span><span aria-hidden="true">⌄</span></button>
+        <div id="workspace-picker" class="workspace-picker">
+          <button id="open-workspace" class="button quiet" type="button" aria-expanded="false" aria-controls="workspace-menu"><span class="avatar" aria-hidden="true">W</span><span id="workspace-label">Workspace</span><span aria-hidden="true">⌄</span></button>
+          <section id="workspace-menu" class="workspace-menu" aria-labelledby="workspace-title" hidden>
+            <h2 id="workspace-title">Recent workspaces</h2>
+            <ul id="recent-workspaces" class="recent-workspaces"></ul>
+            <form id="workspace-form">
+              <div class="form-row"><label for="workspace-id">Open by workspace ID</label><input id="workspace-id" name="workspace" maxlength="160" required></div>
+              <p id="workspace-error" class="inline-error" role="alert" hidden></p>
+              <button class="button primary" type="submit">Open workspace</button>
+            </form>
+          </section>
+        </div>
       </header>
       <main id="main">
         <div class="heading">
@@ -47,14 +58,6 @@
         <p id="rule-error" class="inline-error" role="alert" hidden></p>
       </div>
       <footer class="dialog-footer"><button class="button secondary" type="button" data-close="rule-dialog">Cancel</button><button class="button primary" type="submit" id="save-rule">Create rule</button></footer>
-    </form>
-  </dialog>
-
-  <dialog id="workspace-dialog" class="modal" aria-labelledby="workspace-title">
-    <form id="workspace-form">
-      <header class="dialog-header"><h2 id="workspace-title">Open workspace</h2><button class="button icon" type="button" data-close="workspace-dialog" aria-label="Close">×</button></header>
-      <div class="dialog-body"><div class="form-row"><label for="workspace-id">Workspace ID</label><input id="workspace-id" name="workspace" maxlength="160" required aria-describedby="workspace-hint"><small id="workspace-hint">Use the same ID on another device to open these rules. An ID is not a password.</small></div><p id="workspace-error" class="inline-error" role="alert" hidden></p></div>
-      <footer class="dialog-footer"><button class="button secondary" type="button" data-close="workspace-dialog">Cancel</button><button class="button primary" type="submit">Open workspace</button></footer>
     </form>
   </dialog>
 

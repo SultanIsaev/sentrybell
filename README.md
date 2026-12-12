@@ -36,7 +36,9 @@ The script builds the selected commit for Linux amd64, uploads it over SSH with 
 
 Open `/ui/` to build price, indicator, fundamental, and news rules. Use the custom JSON option for condition trees and provider options. Active rules can be searched, filtered, deleted, or backtested where applicable. Alert history shows the triggering time, the detection time, and the recorded values. WebSocket updates use the history endpoint to recover missed alerts.
 
-The browser creates a workspace ID on first use and remembers it locally. Open an existing ID from the workspace menu to use the same rules on another device. The public judging deployment uses the API's user ID for scope. Anyone with the ID can access that workspace.
+The browser creates a workspace ID on first use and remembers the five most recently used workspaces, with the current one first. Switch from the workspace menu or enter an existing ID. Click outside the menu or press Escape to close it. The public judging deployment uses the API's user ID for scope. Anyone with the ID can access that workspace.
+
+The dashboard sorts alerts by event time, newest first, then by alert ID for equal timestamps. The history period filters by detection time, and the API returns alerts oldest first by detection time.
 
 A Chrome smoke test on public HTTPS created a rule, received the firing over WebSocket, opened its history, deleted the rule, and verified workspace isolation. It also checked the mobile form and ran a 365-day BTC/USD backtest with Twelve Data.
 
