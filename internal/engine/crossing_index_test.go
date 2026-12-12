@@ -65,7 +65,7 @@ func TestIndexedCrossingRequiresItsOwnBaselineAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := addTestRule(t, e, `{"left":{"value":10},"op":"crosses_below","right":{"price":{}}}`, "EVAL:X")
-	restarted, err := New(t.Context(), repo, nil)
+	restarted, err := New(t.Context(), repo, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

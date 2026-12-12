@@ -52,7 +52,8 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 	}
 	defer store.Close()
 	hub := delivery.New()
-	e, err := engine.New(startup, store, hub)
+	rest := twelvedata.New(key)
+	e, err := engine.New(startup, store, hub, rest)
 	cancel()
 	if err != nil {
 		return err
@@ -72,7 +73,6 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 	market := &feed.Feed{URL: wsURL, APIKey: key, Logger: logger}
 	var ready atomic.Bool
 	ready.Store(true)
-	rest := twelvedata.New(key)
 	backtest := daily.New(daily.NewProvider(rest))
 	newsFeed := &news.Feed{Source: news.NewProvider(rest), Logger: logger}
 	handler := api.New(e, store, backtest, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

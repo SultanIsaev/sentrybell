@@ -251,11 +251,11 @@ components:
           properties:
             indicator:
               type: object
-              description: Daily indicator. Pass supported Twelve Data parameters directly and specify field for a multi-output indicator when needed.
+              description: A 1day REST indicator or a stream SMA, EMA, RSI, MACD, Bollinger Bands or ROC. Supply field to select a MACD or Bollinger Bands output. Stream indicators cannot be combined with daily indicators or fundamentals.
               required: [name, interval]
               properties:
                 name: {type: string, minLength: 1}
-                interval: {const: 1day}
+                interval: {enum: [1min, 5min, 1h, 1day]}
                 time_period: {type: integer, minimum: 1}
                 field: {type: string}
         - type: object

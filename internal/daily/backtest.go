@@ -55,8 +55,8 @@ func (b *Backtester) Run(ctx context.Context, rule rules.Rule, days int) ([]Aler
 	if days < 1 || days > MaxDays {
 		return nil, engine.InputError(fmt.Sprintf("days must be between 1 and %d trading days", MaxDays))
 	}
-	if rule.News != nil {
-		return nil, engine.InputError("news rules fire on publications and do not have a daily candle backtest")
+	if rule.News != nil || len(rule.StreamIndicators) > 0 {
+		return nil, engine.InputError("daily backtests require price-only conditions, 1day indicators or fundamental fields")
 	}
 	for _, symbol := range rule.Symbols {
 		if strings.HasPrefix(symbol, rules.EvalPrefix) {

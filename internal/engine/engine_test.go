@@ -59,7 +59,7 @@ func (m *memoryStore) Apply(_ context.Context, change Change) ([]Alert, error) {
 func newTestEngine(t *testing.T) (*Engine, *memoryStore) {
 	t.Helper()
 	store := &memoryStore{rules: make(map[string]rules.Rule), states: make(map[string]*SymbolState)}
-	e, err := New(t.Context(), store, nil)
+	e, err := New(t.Context(), store, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestNestedConditionsRestoreAndIsolateSymbols(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	restarted, err := New(t.Context(), repo, nil)
+	restarted, err := New(t.Context(), repo, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

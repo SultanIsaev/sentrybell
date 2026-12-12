@@ -9,9 +9,10 @@ import (
 )
 
 type symbolMatcher struct {
-	generic []*rules.Rule
-	above   *crossingNode
-	below   *crossingNode
+	generic    []*rules.Rule
+	indicators map[rules.Indicator]int
+	above      *crossingNode
+	below      *crossingNode
 }
 
 type indexedCrossing struct {
@@ -21,6 +22,14 @@ type indexedCrossing struct {
 }
 
 func (m *symbolMatcher) add(symbol string, rule *rules.Rule) {
+	if len(rule.StreamIndicators) > 0 {
+		if m.indicators == nil {
+			m.indicators = make(map[rules.Indicator]int)
+		}
+		for _, spec := range rule.StreamIndicators {
+			m.indicators[spec]++
+		}
+	}
 	threshold, above, ok := rule.Compiled.PriceCrossing()
 	firstTick, hasStart := rule.CrossingStart[symbol]
 	if !ok || !hasStart {
@@ -36,6 +45,13 @@ func (m *symbolMatcher) add(symbol string, rule *rules.Rule) {
 }
 
 func (m *symbolMatcher) remove(symbol string, rule *rules.Rule) {
+	for _, spec := range rule.StreamIndicators {
+		if m.indicators[spec] == 1 {
+			delete(m.indicators, spec)
+		} else {
+			m.indicators[spec]--
+		}
+	}
 	threshold, above, ok := rule.Compiled.PriceCrossing()
 	if _, hasStart := rule.CrossingStart[symbol]; !ok || !hasStart {
 		m.generic = slices.DeleteFunc(m.generic, func(candidate *rules.Rule) bool { return candidate.ID == rule.ID })

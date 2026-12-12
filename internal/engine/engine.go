@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"sentrybell/internal/indicator"
 	"sentrybell/internal/price"
 	"sentrybell/internal/rules"
 )
@@ -47,11 +47,12 @@ type Tick struct {
 }
 
 type SymbolState struct {
-	LastPrice float64         `json:"last_price"`
-	LastTick  time.Time       `json:"last_tick"`
-	Sequence  int64           `json:"sequence"`
-	Matches   map[string]bool `json:"matches"`
-	previous  price.Value
+	LastPrice  float64                     `json:"last_price"`
+	LastTick   time.Time                   `json:"last_tick"`
+	Sequence   int64                       `json:"sequence"`
+	Matches    map[string]bool             `json:"matches"`
+	Indicators map[string]*indicator.Track `json:"indicators,omitempty"`
+	previous   price.Value
 }
 
 type Alert struct {
@@ -96,51 +97,53 @@ type Stats struct {
 }
 
 type Engine struct {
-	store         Store
-	publisher     AlertPublisher
-	now           func() time.Time
-	waiters       chan struct{}
-	gate          chan struct{}
-	failed        chan struct{}
-	failOnce      sync.Once
-	failure       error
-	stopping      chan struct{}
-	closeOnce     sync.Once
-	admission     sync.RWMutex
-	marketShards  [marketShardCount]marketShard
-	marketWorkers sync.WaitGroup
-	writes        chan writeRequest
-	writerDone    chan struct{}
-	writerCtx     context.Context
-	stopWriter    context.CancelFunc
-	byUser        map[string]map[string]*rules.Rule
-	bySymbol      map[string][]*rules.Rule
-	byNewsSymbol  map[string][]*rules.Rule
-	matchers      map[string]*symbolMatcher
-	states        map[string]*SymbolState
-	ruleCount     int
-	evalSymbols   int
-	marketSymbols int
-	subscriptions atomic.Pointer[[]string]
-	accepted      atomic.Uint64
-	stale         atomic.Uint64
-	busy          atomic.Uint64
-	failures      atomic.Uint64
-	queueNS       atomic.Uint64
-	evalNS        atomic.Uint64
-	commitNS      atomic.Uint64
-	commits       atomic.Uint64
-	marketFailed  atomic.Uint64
+	store            Store
+	publisher        AlertPublisher
+	warmup           Warmup
+	now              func() time.Time
+	waiters          chan struct{}
+	gate             chan struct{}
+	failed           chan struct{}
+	failOnce         sync.Once
+	failure          error
+	stopping         chan struct{}
+	closeOnce        sync.Once
+	admission        sync.RWMutex
+	marketShards     [marketShardCount]marketShard
+	marketWorkers    sync.WaitGroup
+	writes           chan writeRequest
+	writerDone       chan struct{}
+	writerCtx        context.Context
+	stopWriter       context.CancelFunc
+	byUser           map[string]map[string]*rules.Rule
+	bySymbol         map[string][]*rules.Rule
+	byNewsSymbol     map[string][]*rules.Rule
+	matchers         map[string]*symbolMatcher
+	states           map[string]*SymbolState
+	ruleCount        int
+	evalSymbols      int
+	marketSymbols    int
+	indicatorSymbols int
+	subscriptions    atomic.Pointer[[]string]
+	accepted         atomic.Uint64
+	stale            atomic.Uint64
+	busy             atomic.Uint64
+	failures         atomic.Uint64
+	queueNS          atomic.Uint64
+	evalNS           atomic.Uint64
+	commitNS         atomic.Uint64
+	commits          atomic.Uint64
+	marketFailed     atomic.Uint64
 }
 
-func New(ctx context.Context, store Store, publisher AlertPublisher) (*Engine, error) {
+func New(ctx context.Context, store Store, publisher AlertPublisher, warmup Warmup) (*Engine, error) {
 	definitions, states, err := store.Load(ctx)
 	if err != nil {
 		return nil, err
 	}
 	writerCtx, stopWriter := context.WithCancel(context.Background())
 	e := &Engine{
-		store: store, publisher: publisher, now: time.Now, waiters: make(chan struct{}, 64),
+		store: store, publisher: publisher, warmup: warmup, now: time.Now, waiters: make(chan struct{}, 64),
 		gate: make(chan struct{}, 1), failed: make(chan struct{}), stopping: make(chan struct{}),
 		byUser: make(map[string]map[string]*rules.Rule), bySymbol: make(map[string][]*rules.Rule),
 		states: make(map[string]*SymbolState), byNewsSymbol: make(map[string][]*rules.Rule), matchers: make(map[string]*symbolMatcher),
@@ -300,11 +303,19 @@ func (e *Engine) add(rule *rules.Rule) {
 			matcher = &symbolMatcher{}
 			matchers[symbol] = matcher
 		}
+		hadIndicators := len(matcher.indicators) > 0
 		matcher.add(symbol, rule)
+		if !hadIndicators && len(matcher.indicators) > 0 {
+			e.indicatorSymbols++
+		}
 	}
 }
 
 func (e *Engine) Create(ctx context.Context, user string, rule rules.Rule) (string, error) {
+	warm, err := e.warmRule(ctx, rule)
+	if err != nil {
+		return "", err
+	}
 	unlock, err := e.acquire(ctx)
 	if err != nil {
 		return "", err
@@ -344,9 +355,14 @@ func (e *Engine) Create(ctx context.Context, user string, rule rules.Rule) (stri
 			rule.CrossingStart[symbol] = sequence + 1
 		}
 	}
-	if err := e.commit(Change{Create: &rule}); err != nil {
+	indicatorChanges, err := e.prepareIndicatorRule(rule, warm)
+	if err != nil {
 		return "", err
 	}
+	if err := e.commit(Change{Create: &rule, States: indicatorChanges}); err != nil {
+		return "", err
+	}
+	e.applyStates(indicatorChanges)
 	changed := marketSymbols != e.marketSymbols
 	e.add(&rule)
 	if changed {
@@ -410,11 +426,20 @@ func (e *Engine) Delete(ctx context.Context, user, id string) error {
 				changed[symbol] = nil
 				continue
 			}
-			if _, seen := state.Matches[id]; seen {
-				next := *state
-				next.Matches = maps.Clone(state.Matches)
+			_, seen := state.Matches[id]
+			if seen || len(rule.StreamIndicators) > 0 {
+				next := beginState(state)
 				delete(next.Matches, id)
-				changed[symbol] = &next
+				if len(rule.StreamIndicators) > 0 {
+					configs := make(seriesConfigs)
+					for _, remaining := range e.bySymbol[symbol] {
+						if remaining.ID != id {
+							configs.include(remaining.StreamIndicators)
+						}
+					}
+					next.configureIndicators(configs, nil)
+				}
+				changed[symbol] = next
 			}
 		}
 	}
@@ -441,7 +466,11 @@ func (e *Engine) Delete(ctx context.Context, user, id string) error {
 		for _, symbol := range rule.Symbols {
 			matchers := e.matchersForSymbol(symbol)
 			matcher := matchers[symbol]
+			hadIndicators := len(matcher.indicators) > 0
 			matcher.remove(symbol, rule)
+			if hadIndicators && len(matcher.indicators) == 0 {
+				e.indicatorSymbols--
+			}
 			if matcher.empty() {
 				delete(matchers, symbol)
 			}

@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"sentrybell/internal/indicator"
 )
 
 const EvalPrefix = "EVAL:"
@@ -24,12 +26,13 @@ type Definition struct {
 type Rule struct {
 	ID string `json:"rule_id"`
 	Definition
-	User          string           `json:"-"`
-	Compiled      *Condition       `json:"-"`
-	Daily         bool             `json:"-"`
-	News          *NewsCondition   `json:"-"`
-	CreatedAt     time.Time        `json:"-"`
-	CrossingStart map[string]int64 `json:"-"`
+	User             string           `json:"-"`
+	Compiled         *Condition       `json:"-"`
+	Daily            bool             `json:"-"`
+	News             *NewsCondition   `json:"-"`
+	CreatedAt        time.Time        `json:"-"`
+	CrossingStart    map[string]int64 `json:"-"`
+	StreamIndicators []Indicator      `json:"-"`
 }
 
 func (r Rule) IsStream() bool { return !r.Daily && r.News == nil }
@@ -43,9 +46,12 @@ type Condition struct {
 }
 
 type Indicator struct {
-	Name    string
-	Field   string
-	Options string
+	Name     string
+	Field    string
+	Options  string
+	Interval string
+	Config   indicator.Config
+	Key      string
 }
 
 type operand struct {
@@ -202,6 +208,10 @@ func Compile(def Definition) (Rule, error) {
 	if err != nil {
 		return Rule{}, err
 	}
+	stream := slices.DeleteFunc(condition.Indicators(), func(spec Indicator) bool { return spec.Interval == "1day" })
+	if daily && len(stream) > 0 {
+		return Rule{}, errors.New("stream indicators cannot be combined with daily indicators or fundamental fields")
+	}
 	if daily {
 		for _, symbol := range symbols {
 			if strings.HasPrefix(symbol, EvalPrefix) {
@@ -209,7 +219,7 @@ func Compile(def Definition) (Rule, error) {
 			}
 		}
 	}
-	return Rule{Definition: def, Compiled: condition, Daily: daily}, nil
+	return Rule{Definition: def, Compiled: condition, Daily: daily, StreamIndicators: stream}, nil
 }
 
 func compileCondition(data json.RawMessage, path string, depth int, nodes *int, daily *bool) (*Condition, error) {
@@ -281,18 +291,18 @@ func compileOperand(data json.RawMessage, path string, daily *bool) (operand, er
 		return operand{price: true}, nil
 	}
 	if raw, ok := obj["indicator"]; ok {
-		var indicator struct {
+		var input struct {
 			Name       string `json:"name"`
 			Interval   string `json:"interval"`
 			TimePeriod *int   `json:"time_period"`
 		}
-		if json.Unmarshal(raw, &indicator) != nil || indicator.Name == "" {
+		if json.Unmarshal(raw, &input) != nil || strings.TrimSpace(input.Name) == "" {
 			return operand{}, fmt.Errorf("%s.indicator requires a name and interval", path)
 		}
-		if indicator.Interval != "1day" {
-			return operand{}, fmt.Errorf("%s.indicator.interval %q is unsupported; use 1day", path, indicator.Interval)
+		if input.Interval != "1day" && indicator.Duration(input.Interval) == 0 {
+			return operand{}, fmt.Errorf("%s.indicator.interval %q is unsupported; use 1min, 5min, 1h or 1day", path, input.Interval)
 		}
-		if indicator.TimePeriod != nil && *indicator.TimePeriod <= 0 {
+		if input.TimePeriod != nil && *input.TimePeriod <= 0 {
 			return operand{}, fmt.Errorf("%s.indicator.time_period must be positive", path)
 		}
 		var options map[string]json.RawMessage
@@ -317,10 +327,20 @@ func compileOperand(data json.RawMessage, path string, daily *bool) (operand, er
 		if err != nil {
 			return operand{}, err
 		}
-		*daily = true
-		return operand{indicator: &Indicator{
-			Name: strings.ToLower(strings.TrimSpace(indicator.Name)), Field: field, Options: string(parameters),
-		}}, nil
+		spec := &Indicator{
+			Name: strings.ToLower(strings.TrimSpace(input.Name)), Field: field, Options: string(parameters), Interval: input.Interval,
+		}
+		if input.Interval == "1day" {
+			*daily = true
+		} else {
+			var err error
+			spec.Config, spec.Field, err = indicator.Parse(spec.Name, spec.Field, spec.Options)
+			if err != nil {
+				return operand{}, fmt.Errorf("%s.indicator: %w", path, err)
+			}
+			spec.Key = spec.Config.Key()
+		}
+		return operand{indicator: spec}, nil
 	}
 	if raw, ok := obj["field"]; ok {
 		var input string

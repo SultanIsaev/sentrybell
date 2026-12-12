@@ -36,7 +36,7 @@ func TestIndependentShardsMatchWhilePersistenceIsBlocked(t *testing.T) {
 		memoryStore: &memoryStore{rules: make(map[string]rules.Rule), states: make(map[string]*SymbolState)},
 		entered:     make(chan struct{}), release: make(chan struct{}),
 	}
-	e, err := New(t.Context(), store, nil)
+	e, err := New(t.Context(), store, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func (p publishedAlerts) Publish(alerts []Alert) {
 func TestDeliveryFollowsConfirmedCommit(t *testing.T) {
 	repo := &memoryStore{rules: make(map[string]rules.Rule), states: make(map[string]*SymbolState)}
 	publisher := make(publishedAlerts, 2)
-	e, err := New(t.Context(), repo, publisher)
+	e, err := New(t.Context(), repo, publisher, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

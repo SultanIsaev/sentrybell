@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"sentrybell/internal/indicator"
 	"sentrybell/internal/price"
 	"sentrybell/internal/rules"
 )
@@ -17,6 +18,12 @@ func beginState(previous *SymbolState) *SymbolState {
 	}
 	copy := *previous
 	copy.Matches = maps.Clone(previous.Matches)
+	if len(previous.Indicators) > 0 {
+		copy.Indicators = make(map[string]*indicator.Track, len(previous.Indicators))
+		for interval, track := range previous.Indicators {
+			copy.Indicators[interval] = track.Clone()
+		}
+	}
 	return &copy
 }
 
@@ -43,6 +50,20 @@ func matchTick(state *SymbolState, matcher *symbolMatcher, tick Tick, alerts []A
 		return alerts, nil
 	}
 	current := rules.Observation{Price: tick.Price, Valid: true}
+	var previousIndicators map[rules.Indicator]float64
+	if len(state.Indicators) > 0 {
+		previousIndicators = matcher.indicatorValues(state)
+		current.Indicators = previousIndicators
+		advanced := false
+		for interval, track := range state.Indicators {
+			if track.Advance(tick.Time, indicator.Duration(interval), tick.Price) {
+				advanced = true
+			}
+		}
+		if advanced {
+			current.Indicators = matcher.indicatorValues(state)
+		}
+	}
 	var failed error
 	fire := func(rule *rules.Rule) bool {
 		if len(alerts) >= maxBatchAlerts {
@@ -72,7 +93,7 @@ func matchTick(state *SymbolState, matcher *symbolMatcher, tick Tick, alerts []A
 	}
 	for _, rule := range matcher.generic {
 		matched, seen := state.Matches[rule.ID]
-		previous := rules.Observation{Price: state.LastPrice, Valid: seen}
+		previous := rules.Observation{Price: state.LastPrice, Valid: seen, Indicators: previousIndicators}
 		next := rule.Compiled.Match(previous, current)
 		state.Matches[rule.ID] = next
 		if !matched && next && !fire(rule) {
