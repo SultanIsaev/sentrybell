@@ -452,16 +452,18 @@ $('delete-form').addEventListener('submit', async event => {
   event.preventDefault();
   const current = state.pending;
   if (!current) return;
+  const version = state.scopeVersion;
   const button = $('delete-button');
   button.disabled = true;
   showMessage($('delete-error'), '');
   try {
     await request('/rules/' + encodeURIComponent(current.rule_id), {method: 'DELETE'});
+    if (version !== state.scopeVersion) return;
     $('delete-dialog').close();
     showMessage($('notice'), `Rule deleted · ${current.name}`);
     void loadRules();
   } catch (error) {
-    showMessage($('delete-error'), error.message, true);
+    if (version === state.scopeVersion) showMessage($('delete-error'), error.message, true);
   } finally { button.disabled = false; }
 });
 

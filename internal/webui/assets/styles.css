@@ -100,6 +100,7 @@ dialog form { display: flex; flex-direction: column; min-height: 100%; }
 .dialog-body { display: grid; gap: 15px; padding: 20px 21px; align-content: start; flex: 1; }
 .dialog-footer { position: sticky; bottom: 0; display: flex; gap: 9px; justify-content: flex-end; padding: 14px 21px; border-top: 1px solid var(--line); background: var(--surface); }
 .form-row { display: grid; gap: 5px; min-width: 0; }
+.form-row input, .form-row select, .form-row textarea { width: 100%; min-width: 0; }
 .form-row label { font-weight: 670; font-size: 14px; }
 .form-row small { color: var(--muted); font-size: 12px; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }

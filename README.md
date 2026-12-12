@@ -16,6 +16,7 @@ Set `TWELVE_DATA_API_KEY` in the process environment to connect to Twelve Data. 
 
 - `GET /healthz` reports readiness, feed activity, daily refresh progress, the REST credit budget, and aggregate queue, timing, and persistence counters.
 - `GET /openapi.yaml` describes the graded API and recursive rule schema.
+- `GET /ui/` opens the trader workspace and uses the same API as the evaluator.
 - `POST /users/{user_id}/rules` accepts a rule definition.
 - `GET /users/{user_id}/alerts?since=...` returns committed history ordered by `detected_at`. Include a narrower `since` when more than 10,000 rows match.
 - `GET /users/{user_id}/alerts/live` upgrades to WebSocket. Each text frame contains one committed alert for that user.
@@ -30,6 +31,12 @@ bash deploy/publish.sh user@server https://sentrybell.com HEAD
 ```
 
 The script builds the selected commit for Linux amd64, uploads it over SSH with its SHA-256, and checks public readiness. Set `SENTRYBELL_DEPLOY_PORT` for a different SSH port or `SENTRYBELL_DEPLOY_GOARCH` for a different VM architecture. The installed helper serializes deployments, switches the release symlink, restarts SentryBell, and rolls back if local readiness fails.
+
+## Trader workspace
+
+Open `/ui/` to build price, indicator, fundamental, and news rules. Use the custom JSON option for condition trees and provider options. Active rules can be searched, filtered, deleted, or backtested where applicable. Alert history shows the triggering time, the detection time, and the recorded values. WebSocket updates use the history endpoint to recover missed alerts.
+
+The browser creates a workspace ID on first use and remembers it locally. Open an existing ID from the workspace menu to use the same rules on another device. The public judging deployment uses the API's user ID for scope. Anyone with the ID can access that workspace.
 
 ## Evaluation and recovery
 
