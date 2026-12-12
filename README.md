@@ -1,6 +1,6 @@
 # SentryBell
 
-SentryBell evaluates user-scoped price rules on Twelve Data's WebSocket and accepts deterministic ticks from the public grading API. PostgreSQL stores rules, evaluation checkpoints, and alert history.
+SentryBell evaluates user-scoped price rules on Twelve Data's WebSocket, runs historical daily backtests, and accepts deterministic ticks from the public grading API. PostgreSQL stores rules, evaluation checkpoints, and alert history.
 
 ## Run
 
@@ -18,6 +18,7 @@ Set `TWELVE_DATA_API_KEY` in the process environment to connect to Twelve Data. 
 - `GET /openapi.yaml` describes the graded API and recursive rule schema.
 - `POST /users/{user_id}/rules` accepts a rule definition.
 - `GET /users/{user_id}/alerts?since=...` returns committed history ordered by `detected_at`. Include a narrower `since` when more than 10,000 rows match.
+- `GET /users/{user_id}/rules/{rule_id}/backtest?days=30` returns the firings over the last N closed trading candles per symbol. Dates use `YYYY-MM-DD`.
 
 For a release, run the binary as an unprivileged systemd service with `Restart=on-failure`, a private environment file, and a TLS reverse proxy to the loopback listener. The [systemd unit](deploy/sentrybell.service) uses `/opt/sentrybell/current/sentrybell` and reads `/etc/sentrybell/sentrybell.env`. The [environment template](deploy/sentrybell.env.example) assumes local PostgreSQL with peer authentication for the `sentrybell` OS and database roles. Store the filled environment file outside Git with root-only permissions. The grading routes `/users/...` and `/eval/ticks` accept requests without credentials. User IDs scope records and confer no authentication. Use a grader-specific instance for public judging.
 
@@ -29,13 +30,25 @@ An eval batch checks every timestamp against committed and earlier in-batch time
 
 The WebSocket client sends heartbeats, reconnects with bounded jitter, and restores market subscriptions. It accepts equal source timestamps in receive order and counts older timestamps as stale. `EVAL:` symbols stay out of subscriptions. The provider documents price timestamps, with no replay cursor or event ID in the payload. On a gap the engine resumes from its last committed observation, and crossings compare observations actually received. A fresh request that repeats an equal-timestamp sequence is indistinguishable from legitimate ticks when the source provides no idempotency key.
 
-Level 2 price comparisons and Level 3 checkpoint recovery are implemented. The server stores daily indicator definitions for validation and CRUD, while daily evaluation and backtests are outside this release. The service makes no Twelve Data REST requests. WebSocket subscriptions consume the provider's separate symbol allowance.
+## Daily backtests
+
+Backtests read an immutable snapshot of the user's rule and evaluate each symbol independently using the shared condition tree. The price operand is the daily close. Indicator values come from the corresponding Twelve Data endpoint and are joined to candles by date. A missing indicator value makes comparisons with that operand false. Two earlier candles seed the prior operands and condition state when available. Backtest results stay out of live alert history.
+
+Crypto and forex use the provider's UTC daily dates. Equities use exchange-local dates and include a same-day candle when Twelve Data reports the regular session closed and the next open on a later date. A same-day equity candle is omitted if closure cannot be verified. The last N means N observed closed candles, including gaps in exchange calendars.
+
+Daily indicator definitions use `interval: "1day"` and support Twelve Data parameters such as `time_period` and `series_type`. For multi-output indicators, use `field` to select the output when there is no default. The Twelve Data indicator catalog supplies allowed parameters and outputs. Daily definitions with indicators are used by backtests. Price-only rules can also evaluate live ticks.
+
+The engine shares one 610-credit REST budget per UTC minute across all backtests. Each upstream call spends one credit under the hackathon contract. A bounded cache and in-flight coalescing share candle, indicator, catalog, and market-state responses across users. A provider `429` blocks new REST calls until the next minute. WebSocket subscriptions consume a separate provider allowance.
 
 Run the official evaluator from the organizers' `evals` directory. First run the implemented sections and save the stream state. Send `SIGKILL` to SentryBell alone, restart it against the same database, and run the restart phase.
 
 ```sh
-python3 run_evals.py --url "$SENTRYBELL_PUBLIC_URL" --only validation,crud,stream --save-state /tmp/sentrybell-eval-state.json
+python3 run_evals.py --url "$SENTRYBELL_PUBLIC_URL" --only validation,crud,daily,stream --save-state /tmp/sentrybell-eval-state.json
 python3 run_evals.py --url "$SENTRYBELL_PUBLIC_URL" --after-restart /tmp/sentrybell-eval-state.json
 ```
 
-The official evaluator passed locally with PostgreSQL and a simulated WebSocket provider. Validation passed 8/8, CRUD 5/5, stream 9/9, and restart 3/3 after `kill -9`. An independent HTTP check covered multi-symbol atomic rejection, visibility after acknowledgment, nanosecond event time, inclusive history filtering, and rearming after restart. With the hackathon Twelve Data key, the official public HTTPS run passed validation 8/8, CRUD 5/5, and Level 2 stream 9/9, including BTC/USD, ETH/USD, and EUR/USD. After `kill -9`, the official Level 3 restart check passed 3/3. Rules and alert counts survived, and a new live rule fired within 30 seconds. The stream run measured 16.138 s median and 16.219 s maximum from source timestamp to detection, so it does not verify Level 5 latency.
+## Verified release
+
+The official evaluator passed on the public HTTPS release with the hackathon Twelve Data key. Level 1 daily backtests passed 13/13, Level 2 live stream passed 9/9, and Level 3 restart passed 3/3 after `kill -9`. Validation passed 8/8 and CRUD 5/5. BTC/USD, ETH/USD, and EUR/USD produced the expected live results. After restart, rules and alert counts survived and a new live rule fired within 30 seconds.
+
+Independent checks cover multi-symbol atomic rejection, visibility after acknowledgment, nanosecond event time, inclusive history filtering, dynamic indicator crossings, missing indicator observations, and rearming after restart. The latest stream regression measured 52.108 s median and 54.043 s maximum from source timestamp to detection, so it does not verify Level 5 latency.
