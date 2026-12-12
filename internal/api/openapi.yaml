@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: SentryBell
   version: 0.1.0
-  description: Price alerts from live and evaluator ticks, and historical backtests over closed daily candles.
+  description: Price alerts from live and evaluator ticks, and historical backtests over closed daily candles with fundamental snapshots.
 paths:
   /users/{user_id}/rules:
     parameters:
@@ -230,6 +230,15 @@ components:
                 interval: {const: 1day}
                 time_period: {type: integer, minimum: 1}
                 field: {type: string}
+        - type: object
+          additionalProperties: false
+          required: [field]
+          properties:
+            field:
+              type: string
+              maxLength: 256
+              description: Twelve Data endpoint followed by a dotted JSON path. Numeric array indices are zero-based. The current value stays fixed across the backtest window.
+              example: earnings.earnings.0.eps_actual
     Tick:
       type: object
       additionalProperties: false

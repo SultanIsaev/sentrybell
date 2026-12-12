@@ -10,7 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
+	"regexp"
 	"sync"
 	"time"
 )
@@ -22,6 +22,8 @@ const (
 	maxResponse   = 256 << 10
 	maxConcurrent = 8
 )
+
+var providerEndpoint = regexp.MustCompile(`^[a-z][a-z0-9_]*(/[a-z][a-z0-9_]*){0,3}$`)
 
 var (
 	ErrDisabled = errors.New("daily market data is unavailable: TWELVE_DATA_API_KEY is not configured")
@@ -94,7 +96,7 @@ func (c *Client) Get(ctx context.Context, endpoint string, params url.Values, tt
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
 	}
-	if endpoint == "" || strings.ContainsAny(endpoint, "/?#%\\.") {
+	if !providerEndpoint.MatchString(endpoint) {
 		return Response{}, errors.New("invalid Twelve Data endpoint")
 	}
 	cacheKey := "/" + endpoint + "?" + params.Encode()

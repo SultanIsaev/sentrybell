@@ -15,6 +15,7 @@ const (
 	DefaultDays   = 30
 	MaxDays       = 365
 	maxIndicators = 16
+	maxEndpoints  = 16
 )
 
 type Candle struct {
@@ -22,9 +23,15 @@ type Candle struct {
 	Close float64
 }
 
+type History struct {
+	Candles        []Candle
+	InstrumentType string
+}
+
 type MarketData interface {
-	Candles(context.Context, string, int, time.Time) ([]Candle, error)
+	Candles(context.Context, string, int, time.Time) (History, error)
 	Indicators(context.Context, string, string, int, []rules.Indicator) (map[rules.Indicator]map[string]float64, error)
+	Fundamentals(context.Context, string, string, []rules.Field) (map[rules.Field]float64, error)
 }
 
 type Backtester struct {
@@ -57,6 +64,15 @@ func (b *Backtester) Run(ctx context.Context, rule rules.Rule, days int) ([]Aler
 	if len(specs) > maxIndicators {
 		return nil, engine.InputError(fmt.Sprintf("backtest supports at most %d distinct indicator configurations", maxIndicators))
 	}
+	fields := rule.Compiled.Fields()
+	endpoints := make(map[string]bool)
+	for _, field := range fields {
+		endpoint, _, _ := strings.Cut(string(field), ".")
+		endpoints[endpoint] = true
+	}
+	if len(endpoints) > maxEndpoints {
+		return nil, engine.InputError(fmt.Sprintf("backtest supports at most %d distinct fundamental endpoints", maxEndpoints))
+	}
 	points := 64
 	if days+3 > points {
 		points = 512
@@ -64,10 +80,11 @@ func (b *Backtester) Run(ctx context.Context, rule rules.Rule, days int) ([]Aler
 	now := b.now()
 	alerts := make([]Alert, 0)
 	for _, symbol := range rule.Symbols {
-		candles, err := b.data.Candles(ctx, symbol, points, now)
+		history, err := b.data.Candles(ctx, symbol, points, now)
 		if err != nil {
 			return nil, fmt.Errorf("%s candles: %w", symbol, err)
 		}
+		candles := history.Candles
 		if len(candles) == 0 {
 			continue
 		}
@@ -78,7 +95,14 @@ func (b *Backtester) Run(ctx context.Context, rule rules.Rule, days int) ([]Aler
 				return nil, fmt.Errorf("%s indicators: %w", symbol, err)
 			}
 		}
-		alerts = append(alerts, evaluate(symbol, rule.Compiled, candles, series, days)...)
+		var fundamentals map[rules.Field]float64
+		if len(fields) > 0 {
+			fundamentals, err = b.data.Fundamentals(ctx, symbol, history.InstrumentType, fields)
+			if err != nil {
+				return nil, fmt.Errorf("%s fundamentals: %w", symbol, err)
+			}
+		}
+		alerts = append(alerts, evaluate(symbol, rule.Compiled, candles, series, fundamentals, days)...)
 	}
 	slices.SortFunc(alerts, func(a, b Alert) int {
 		if order := strings.Compare(a.TriggeredAt, b.TriggeredAt); order != 0 {
@@ -89,7 +113,7 @@ func (b *Backtester) Run(ctx context.Context, rule rules.Rule, days int) ([]Aler
 	return alerts, nil
 }
 
-func evaluate(symbol string, condition *rules.Condition, candles []Candle, series map[rules.Indicator]map[string]float64, days int) []Alert {
+func evaluate(symbol string, condition *rules.Condition, candles []Candle, series map[rules.Indicator]map[string]float64, fields map[rules.Field]float64, days int) []Alert {
 	first := max(0, len(candles)-days)
 	// Two warm-up bars establish the previous operands and root truth even
 	// when a branch crosses on the bar immediately before the window.
@@ -98,7 +122,7 @@ func evaluate(symbol string, condition *rules.Condition, candles []Candle, serie
 	var wasTrue bool
 	var alerts []Alert
 	for i, candle := range candles[start:] {
-		current := rules.Observation{Price: candle.Close, Valid: true}
+		current := rules.Observation{Price: candle.Close, Valid: true, Fields: fields}
 		if len(series) > 0 {
 			current.Indicators = make(map[rules.Indicator]float64, len(series))
 			for spec, values := range series {

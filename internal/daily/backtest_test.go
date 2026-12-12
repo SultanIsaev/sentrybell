@@ -78,8 +78,12 @@ type historyStub struct {
 	expectedSpec rules.Indicator
 }
 
-func (s historyStub) Candles(_ context.Context, symbol string, _ int, _ time.Time) ([]Candle, error) {
-	return s.candles[symbol], nil
+func (s historyStub) Candles(_ context.Context, symbol string, _ int, _ time.Time) (History, error) {
+	return History{Candles: s.candles[symbol]}, nil
+}
+
+func (s historyStub) Fundamentals(context.Context, string, string, []rules.Field) (map[rules.Field]float64, error) {
+	return nil, errors.New("unexpected fundamental request")
 }
 
 func (s historyStub) Indicators(_ context.Context, symbol, end string, _ int, specs []rules.Indicator) (map[rules.Indicator]map[string]float64, error) {
@@ -111,13 +115,13 @@ func TestDailyProviderFiltersOpenCandlesAndRefreshesAfterMidnight(t *testing.T) 
 		}
 		return twelvedata.Response{Body: []byte(response), FetchedAt: at}, nil
 	}))
-	candles, err := p.Candles(t.Context(), "AAA/USD", 64, at)
-	if err != nil || !reflect.DeepEqual(candles, []Candle{{"2026-12-11", 10.25}}) {
-		t.Fatalf("open today candle leaked: %v %v", candles, err)
+	history, err := p.Candles(t.Context(), "AAA/USD", 64, at)
+	if err != nil || !reflect.DeepEqual(history.Candles, []Candle{{"2026-12-11", 10.25}}) {
+		t.Fatalf("open today candle leaked: %v %v", history.Candles, err)
 	}
-	candles, err = p.Candles(t.Context(), "AAA/USD", 64, at.Add(2*time.Second))
-	if err != nil || !reflect.DeepEqual(candles, []Candle{{"2026-12-11", 10.25}, {"2026-12-12", 12.75}}) {
-		t.Fatalf("stale candle was reused after midnight: %v %v", candles, err)
+	history, err = p.Candles(t.Context(), "AAA/USD", 64, at.Add(2*time.Second))
+	if err != nil || !reflect.DeepEqual(history.Candles, []Candle{{"2026-12-11", 10.25}, {"2026-12-12", 12.75}}) {
+		t.Fatalf("stale candle was reused after midnight: %v %v", history.Candles, err)
 	}
 }
 
@@ -153,13 +157,13 @@ func TestEquitySameDateRequiresConfirmedRegularClose(t *testing.T) {
 						{"datetime":"2026-12-11","close":"` + current + `"},{"datetime":"2026-12-10","close":10}]}`),
 				}, nil
 			}))
-			candles, err := p.Candles(t.Context(), "ABC", 64, scenario.at)
+			history, err := p.Candles(t.Context(), "ABC", 64, scenario.at)
 			want := []Candle{{"2026-12-10", 10}}
 			if scenario.wantToday {
 				want = append(want, Candle{"2026-12-11", 12})
 			}
-			if err != nil || !reflect.DeepEqual(candles, want) {
-				t.Fatalf("got %v, %v, want %v", candles, err, want)
+			if err != nil || !reflect.DeepEqual(history.Candles, want) {
+				t.Fatalf("got %v, %v, want %v", history.Candles, err, want)
 			}
 		})
 	}

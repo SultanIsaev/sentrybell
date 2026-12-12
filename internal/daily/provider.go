@@ -49,14 +49,15 @@ func NewProvider(rest REST) *Provider { return &Provider{rest: rest} }
 // Candles returns only closed observations, in ascending exchange-date order.
 // A response cached during an open period cannot become a closed candle just
 // because a later caller's clock has crossed a date or session boundary.
-func (p *Provider) Candles(ctx context.Context, symbol string, points int, now time.Time) ([]Candle, error) {
+func (p *Provider) Candles(ctx context.Context, symbol string, points int, now time.Time) (History, error) {
 	data, fetched, err := p.series(ctx, "time_series", symbol, "", points, nil)
 	if err != nil {
-		return nil, classifyProviderError(err, "no daily candle data is available for this symbol")
+		return History{}, classifyProviderError(err, "no daily candle data is available for this symbol")
 	}
-	loc, err := data.Meta.location()
+	meta := data.Meta
+	loc, err := meta.location()
 	if err != nil {
-		return nil, err
+		return History{}, err
 	}
 	today := now.In(loc).Format(time.DateOnly)
 	todayClosed := false
@@ -64,20 +65,20 @@ func (p *Provider) Candles(ctx context.Context, symbol string, points int, now t
 		end := now.In(loc).AddDate(0, 0, -1).Format(time.DateOnly)
 		data, _, err = p.series(ctx, "time_series", symbol, end, points, nil)
 		if err != nil {
-			return nil, err
+			return History{}, err
 		}
 	}
 	// Crypto and forex daily rows use the provider's UTC date and only close
 	// at the next UTC day. Equity rows can close earlier on the same local date.
-	if !data.Meta.continuous() && hasDate(data.Values, today) {
-		todayClosed, err = p.marketClosed(ctx, data.Meta, loc, today)
+	if !meta.continuous() && hasDate(data.Values, today) {
+		todayClosed, err = p.marketClosed(ctx, meta, loc, today)
 		if err != nil {
-			return nil, err
+			return History{}, err
 		}
 		if todayClosed {
 			data, _, err = p.series(ctx, "time_series", symbol, today, points, nil)
 			if err != nil {
-				return nil, err
+				return History{}, err
 			}
 		}
 	}
@@ -87,20 +88,20 @@ func (p *Provider) Candles(ctx context.Context, symbol string, points int, now t
 	for _, row := range data.Values {
 		date, err := candleDate(row)
 		if err != nil {
-			return nil, err
+			return History{}, err
 		}
 		if date > today || (date == today && !todayClosed) || seen[date] {
 			continue
 		}
 		close, ok := number(row["close"])
 		if !ok {
-			return nil, fmt.Errorf("Twelve Data daily candle on %s has no numeric close", date)
+			return History{}, fmt.Errorf("Twelve Data daily candle on %s has no numeric close", date)
 		}
 		candles = append(candles, Candle{Date: date, Close: close})
 		seen[date] = true
 	}
 	slices.SortFunc(candles, func(a, b Candle) int { return strings.Compare(a.Date, b.Date) })
-	return candles, nil
+	return History{Candles: candles, InstrumentType: meta.Type}, nil
 }
 
 func (meta seriesMeta) continuous() bool {
@@ -272,11 +273,7 @@ func (p *Provider) series(ctx context.Context, endpoint, symbol, end string, poi
 	if params == nil {
 		params = make(url.Values)
 	}
-	instrument, exchange, qualified := strings.Cut(symbol, ":")
-	params.Set("symbol", instrument)
-	if qualified {
-		params.Set("exchange", exchange)
-	}
+	setInstrument(params, symbol)
 	params.Set("interval", "1day")
 	params.Set("outputsize", strconv.Itoa(points))
 	params.Set("order", "desc")
@@ -292,6 +289,14 @@ func (p *Provider) series(ctx context.Context, endpoint, symbol, end string, poi
 		return seriesResponse{}, time.Time{}, err
 	}
 	return data, response.FetchedAt, nil
+}
+
+func setInstrument(params url.Values, symbol string) {
+	instrument, exchange, qualified := strings.Cut(symbol, ":")
+	params.Set("symbol", instrument)
+	if qualified {
+		params.Set("exchange", exchange)
+	}
 }
 
 func candleDate(row map[string]json.RawMessage) (string, error) {
@@ -321,6 +326,10 @@ func number(raw json.RawMessage) (float64, bool) {
 			return 0, false
 		}
 	}
+	return finiteNumber(text)
+}
+
+func finiteNumber(text string) (float64, bool) {
 	value, err := strconv.ParseFloat(text, 64)
 	return value, err == nil && !math.IsNaN(value) && !math.IsInf(value, 0)
 }
