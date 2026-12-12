@@ -53,6 +53,22 @@ func TestGenericFundamentalPathsGroupEndpointsAndKeepMissingDistinct(t *testing.
 	}
 }
 
+func TestFundamentalPathsSupportOptionalEndpointWrapper(t *testing.T) {
+	p := NewProvider(getFunc(func(_ context.Context, endpoint string, _ url.Values, _ time.Duration) (twelvedata.Response, error) {
+		if endpoint != "statistics" {
+			t.Fatalf("unexpected endpoint %s", endpoint)
+		}
+		return twelvedata.Response{Body: []byte(`{"market_cap":null,"statistics":{"market_cap":100,"valuations_metrics":{"trailing_pe":21}}}`)}, nil
+	}))
+	short := rules.Field("statistics.valuations_metrics.trailing_pe")
+	explicit := rules.Field("statistics.statistics.valuations_metrics.trailing_pe")
+	missing := rules.Field("statistics.market_cap")
+	snapshot, err := p.Fundamentals(t.Context(), "ABC", "Common Stock", []rules.Field{short, explicit, missing})
+	if err != nil || len(snapshot) != 2 || snapshot[short] != 21 || snapshot[explicit] != 21 {
+		t.Fatalf("unexpected wrapper resolution: %v, %v", snapshot, err)
+	}
+}
+
 func TestFundEarningsUnavailableWithoutBlockingFundStatistics(t *testing.T) {
 	p := NewProvider(getFunc(func(_ context.Context, endpoint string, _ url.Values, _ time.Duration) (twelvedata.Response, error) {
 		if endpoint != "statistics" {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"sentrybell/internal/rules"
@@ -47,7 +48,7 @@ func (p *Provider) Fundamentals(ctx context.Context, symbol, instrumentType stri
 			}
 			documents[endpoint] = doc
 		}
-		if value, ok := fieldNumber(doc, path); ok {
+		if value, ok := fieldNumber(fieldRoot(doc, endpoint, path[0]), path); ok {
 			values[field] = value
 		}
 	}
@@ -66,6 +67,24 @@ func fundamentalApplicable(endpoint, instrumentType string) bool {
 		}
 	}
 	return true
+}
+
+// Some endpoint responses wrap their data under the endpoint name. The
+// contract's statistics example omits this wrapper, while the earnings
+// example includes it. Prefer explicit top-level keys, including null values.
+func fieldRoot(doc any, endpoint, firstKey string) any {
+	root, ok := doc.(map[string]any)
+	if !ok {
+		return doc
+	}
+	if _, explicit := root[firstKey]; explicit {
+		return doc
+	}
+	wrapper, _, _ := strings.Cut(endpoint, "/")
+	if inner, exists := root[wrapper]; exists {
+		return inner
+	}
+	return doc
 }
 
 func fieldNumber(node any, path []string) (float64, bool) {
